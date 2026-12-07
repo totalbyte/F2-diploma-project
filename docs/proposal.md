@@ -68,7 +68,7 @@ ParkOver — хмароорієнтована подієво-керована м
 | --- | --- |
 | Мови програмування | C#, TypeScript, SQL |
 | Архітектурні патерни | Microservices, Database per Service, Event-Driven Architecture (Publish/Subscribe), API Gateway, Saga (оркестрація), Transactional Outbox, CQRS, Clean Architecture, State Machine, RBAC, Retry, Circuit Breaker |
-| Фреймворки та бібліотеки (backend) | ASP.NET Core (.NET 10), Entity Framework Core, SignalR, MassTransit, YARP, Microsoft.Extensions.Http.Resilience |
+| Фреймворки та бібліотеки (backend) | ASP.NET Core (.NET 10), Entity Framework Core, SignalR, Wolverine, YARP, Microsoft.Extensions.Http.Resilience |
 | Фреймворки та бібліотеки (frontend) | React, Vite, Tailwind CSS, shadcn/ui, Framer Motion, MapLibre GL JS, vite-plugin-pwa |
 | Бази даних та сховища | PostgreSQL з розширенням PostGIS; Redis (модель читання, кеш, SignalR backplane, розподілені блокування) |
 | Брокер повідомлень | RabbitMQ з MQTT Plugin |
@@ -140,7 +140,7 @@ The system defines three roles: **driver**, **parking facility operator** and **
 | --- | --- |
 | Programming languages | C#, TypeScript, SQL |
 | Architectural patterns | Microservices, Database per Service, Event-Driven Architecture (Publish/Subscribe), API Gateway, Saga (orchestration), Transactional Outbox, CQRS, Clean Architecture, State Machine, RBAC, Retry, Circuit Breaker |
-| Frameworks and libraries (backend) | ASP.NET Core (.NET 10), Entity Framework Core, SignalR, MassTransit, YARP, Microsoft.Extensions.Http.Resilience |
+| Frameworks and libraries (backend) | ASP.NET Core (.NET 10), Entity Framework Core, SignalR, Wolverine, YARP, Microsoft.Extensions.Http.Resilience |
 | Frameworks and libraries (frontend) | React, Vite, Tailwind CSS, shadcn/ui, Framer Motion, MapLibre GL JS, vite-plugin-pwa |
 | Databases and storage | PostgreSQL with PostGIS; Redis (read model, cache, SignalR backplane, distributed locks) |
 | Message broker | RabbitMQ with MQTT Plugin |

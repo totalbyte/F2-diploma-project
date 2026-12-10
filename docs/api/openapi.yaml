@@ -1,0 +1,1641 @@
+openapi: 3.1.1
+info:
+  title: ParkOver Public API
+  version: 0.5.4
+  summary: Бронювання паркувального місця, оплата через LiqPay і скасування з поверненням коштів.
+  description: |
+    Контракт API-First для сценарію «бронювання → оплата → скасування з поверненням».
+
+    **Взаємодія контейнерів (C4 L2).** PWA (React) → API Gateway (ASP.NET Core 10, YARP) → Booking Service
+    і Payment Service. LiqPay (sandbox) → API Gateway → Payment Service (callback). Платіж створює не клієнт,
+    а сага Booking: `POST /bookings` і `POST /debt-repayments` повертають `paymentId`, Booking надсилає
+    Payment команду створення платежу через RabbitMQ (Wolverine). Готовність платежу PWA визначає за полем
+    `Booking.paymentState`. Асинхронні повідомлення не є операціями цього контракту; їхній каталог наведено
+    наприкінці опису (розділ «Внутрішні повідомлення»).
+
+    **CORS.** PWA роздається тим самим API Gateway, тож запити same-origin. Локально dev-сервер Vite
+    проксіює `/api` на API Gateway, тому CORS-політика не потрібна в жодному середовищі.
+
+    **Автентифікація й авторизація.** Access token OpenIddict — JWT із підписом ES256; API Gateway перевіряє
+    `iss`, `aud`, `exp`, алгоритм і розходження годинника ≤ 30 с (SRS-NFR-SEC-05). Усі операції, крім callback
+    LiqPay, вимагають роль `driver`. Ідентифікатор водія береться з claim `sub` і в запитах не передається.
+    Доступ лише до власних ресурсів; чужий або неіснуючий ресурс у шляху → `404`.
+
+    **Помилки.** Problem Details (RFC 9457), `application/problem+json`, машинозчитуваний код у полі `code`.
+    `400` — запит не відповідає схемі; `422` — синтаксично коректний запит порушує бізнес-правило;
+    `409` — конфлікт стану ресурсу або паралельний запит. `401` повертається без тіла, із заголовком
+    `WWW-Authenticate` (RFC 6750). Перелік кодів відкритий: відомі значення наведено в `ErrorCode`, а
+    невідомий клієнту код обробляється за полем `status`. Problem Details для відповідей API Gateway (YARP,
+    обмежувач частоти, ліміт тіла) формує middleware Gateway.
+
+    Відхилення від RFC 9110: блокування бронювання через заборгованість повертає `402 OUTSTANDING_DEBT`
+    (вимога SRS-FUN-BKG.07), хоча RFC 9110 §15.5.3 резервує код `402` без загальної семантики. Клієнт
+    розрізняє випадок за полем `code`.
+
+    **Кешування.** Усі відповіді API містять `Cache-Control: no-store` (middleware API Gateway): стан бронювання
+    й платежу опитується, а `getPayment` повертає підписані параметри форми оплати. Service Worker PWA не
+    кешує запити до `/api`.
+
+    **Сумісність відповідей.** Клієнт ігнорує невідомі поля відповіді: додавання поля — сумісна зміна.
+    Схеми запитів закриті (`unevaluatedProperties: false`).
+
+    **Ідемпотентність.** Операції створення приймають заголовок `Idempotency-Key`. Ключ прив'язаний до `sub`
+    і зберігається 24 год (SRS-NFR-REL-03). Значення передається без лапок (як у Stripe), а не як рядок
+    Structured Field за draft-ietf-httpapi-idempotency-key-header. Повторний запит із тим самим ключем і тілом повертає збережену
+    відповідь; той самий ключ з іншим тілом → `422 IDEMPOTENCY_KEY_REUSED`; паралельний запит, поки перший
+    не завершено, → `409 IDEMPOTENCY_REQUEST_IN_PROGRESS`. Ключ створюється з орендою 30 с: якщо обробка
+    аварійно перервалася, після завершення оренди наступний запит із тим самим ключем обробляється заново.
+    Відповідь записується в тій самій транзакції, що й створений ресурс; заголовок `Location` повторної
+    відповіді відновлюється з ідентифікатора в збереженому тілі. Відповіді 5xx і `409
+    IDEMPOTENCY_REQUEST_IN_PROGRESS` не зберігаються, тож повтор після тимчасового збою обробляється заново.
+
+    **Обмеження частоти.** 600 запитів/хв на `sub` для автентифікованого клієнта, 100 запитів/хв на IP для
+    анонімного (SRS-NFR-SEC-10); перевищення → `429` із заголовком `Retry-After`.
+
+    **Формати.** Мітки часу — RFC 3339 в UTC (суфікс `Z`). Гроші — об'єкт `Money`: рядок із двома знаками після
+    коми, валюта UAH, округлення до 0,01 «половина — від нуля» (SRS-PAR-32, SRS-PAR-33); суми розраховує лише
+    сервер. Ідентифікатори — UUID v7; виняток — детерміновані ідентифікатори повернень (UUID v5 з ключа
+    ідемпотентності повернення).
+
+    **Внутрішні повідомлення.** Довідковий каталог повідомлень RabbitMQ (Wolverine), на які спираються операції
+    цього контракту й алгоритми підрозділу 2.6. Публікація — через transactional outbox, споживання — через inbox
+    (SRS-NFR-REL-07); усі повідомлення каталогу мають клас `effect` (дедуплікація за ідентифікатором
+    повідомлення). Канонічні схеми визначає специфікація AsyncAPI 3.0 (Розділ 3).
+
+    | Повідомлення | Виробник → споживач | Поля | Призначення |
+    | --- | --- | --- | --- |
+    | `ReserveBenefits` | Booking → Loyalty | `bookingId`, `driverId`, `basePrice`, `discount`, `discountSource`, `benefitGrantId`, `promoCodeId`, `points` | Резерв саме вказаної пільги або промокоду й балів; Loyalty повторно перевіряє доступність пільги чи промокоду, а за `points` > 0 — доступні бали й межу 50 % від `basePrice` − `discount` |
+    | `BenefitsReserved` | Loyalty → Booking | `bookingId`, `discount`, `discountSource`, `points` | Резерв створено; Booking порівнює всі три значення з розрахунком |
+    | `BenefitsRejected` | Loyalty → Booking | `bookingId`, `reason` | Резерв неможливий → компенсація саги |
+    | `ReleaseBenefits` | Booking → Loyalty | `bookingId` | Зняття резерву; змінює лише резерв у стані `reserved` |
+    | `CommitPoints` | Booking → Loyalty | `bookingId`, `reapply` | Списання балів і нарахування за бронювання (`reserved` → `committed`); у стані `returned` нічого не змінює; `reapply = true` — повторне застосування після звільненого резерву |
+    | `PointsCommitted` | Loyalty → Booking | `bookingId` | Бали списано |
+    | `PointsCommitFailed` | Loyalty → Booking | `bookingId`, `error` | Списання неможливе → сповіщення оператору |
+    | `ReturnLoyalty` | Booking → Loyalty | `bookingId`, `points`, `benefitReturned`, `promoReleased` | Повернення за правилом скасування (`committed` → `returned`); у стані `reserved` списання й повернення виконуються атомарно; нарахування балів за бронювання сторнується |
+    | `CreatePayment` | Booking → Payment | `paymentId`, `payerId`, `bookingId` (`null` для погашення боргу), `lines` (`PaymentLineMessage` без `id`), `expiresAt`, `notAfter` | Створення платежу (`order_id` = `paymentId`). `expiresAt` — межа оплати бронювання; для погашення `null`, і Payment встановлює час створення платежу + 10 хв. `notAfter` — строк дійсності команди: для бронювання дорівнює `expiresAt`, для погашення — тайм-аут саги (створення + 60 с). Прострочена команда відкидається |
+    | `PaymentCreated` | Payment → Booking | `paymentId`, `expiresAt` | Форма оплати доступна |
+    | `PaymentSucceeded` | Payment → Booking | `paymentId`, `paidAt`, `lines` (`PaymentLineMessage`) | Оплату підтверджено до `expiresAt` |
+    | `PaymentFailed` | Payment → Booking | `paymentId`, `reason` (`failed`, `late_payment`) | Оплату не отримано або отримано пізно |
+    | `CancelPayment` | Booking → Payment | `paymentId` | Закриття форми оплати (`closed_at`) після компенсації саги, скасування водієм або запізнілого створення платежу погашення |
+    | `RefundRequested` | Booking → Payment | `key`, `paymentId`, `kind`, `referenceId`, `amount`, `reason` | Повернення за рядком; `key` — ідентифікатор повернення |
+    | `PaymentReversed` | Payment → Booking | `paymentId`, `items` (`kind`, `referenceId`, `amount`, `refundId`, `lineAmount`, `lineRefunded`) | Повернення поза системою, розподілене за рядками |
+    | `ExecuteRefund`, `CheckRefund` | Payment → Payment (заплановані) | `key`, `attempt` | Виклик `action=refund` (не більше одного разу; власні повернення одного платежу — по черзі, очікування в черзі не довше `N_MAX` спроб, далі інцидент `refund_queue_blocked`) і звірка невідомого результату за накопичувальною сумою повернень |
+    | `ReconcilePayment` | Payment → Payment (заплановане) | `paymentId` | Звірка платежу запитом `action=status`: через 60 с після `expiresAt`, за втраченого сповіщення і за сповіщення з необробленим часом оплати |
+    | `ResolveReversal` | Оператор → Payment (внутрішня команда) | `paymentId`, `amount`, `incidentId`, `operatorId` | Рішення оператора за відкритим інцидентом `reversal_during_own_refund`; сума не більша за суму інциденту, інцидент закривається в тій самій транзакції. Адміністративний API оператора до цього контракту не входить |
+    | `ResolveRefund` | Оператор → Payment (внутрішня команда) | `refundId`, `outcome` (`succeeded`, `failed`), `liqpayRefundId` (або `null`), `incidentId`, `operatorId` | Рішення оператора за відкритим інцидентом `unknown_outcome`: фіксує фактичний результат повернення, закриває інциденти `refund_queue_blocked` платежу й запускає наступне повернення черги |
+    | `RetryRefund` | Оператор → Payment (внутрішня команда) | `refundId`, `incidentId` (або `null`), `operatorId` | Повторна спроба повернення в стані `failed`: новий елемент `Payment.refunds` на незакриту суму рядка з тією самою підставою |
+    | `SagaTimeout` | Booking → Booking (заплановане) | `bookingId` | Тайм-аут кроку саги бронювання |
+    | `DebtRepaymentTimeout` | Booking → Booking (заплановане) | `paymentId` | Тайм-аут саги погашення: зняття блокування боргів |
+    | `VehicleRegistered`, `VehicleRemoved` | Identity → Booking | `vehicleId`, `driverId`, `version` | Оновлення репліки автомобілів для перевірки `VEHICLE_NOT_FOUND`; застаріла версія відкидається |
+    | `AuditEvent` | Booking, Payment → Identity | `eventType`, `subject`, `details`, `occurredAt` | Запис у журнал аудиту: інциденти, події безпеки |
+    | `NotifyOperator` | Booking, Payment → Identity | `subject`, `details` | Сповіщення оператора (лист) |
+
+    `PaymentLineMessage` — рядок платежу в повідомленнях: `id` (у `CreatePayment` відсутній, його призначає
+    Payment), `kind` (`booking`, `booking_extension`, `debt`), `referenceId`, `amount` (`Money`).
+
+    Паркувальна сесія для `immediate` створюється в транзакції підтвердження бронювання, а завершується в
+    транзакції скасування (той самий сервіс і та сама БД), тому окремих повідомлень для неї немає.
+
+    **Синхронний запит Booking → Loyalty.** Внутрішній HTTP-запит Loyalty Service `POST /internal/v1/quotes`
+    (через API Gateway не публікується; тайм-аути й повтори за SRS-PAR-50). Вхід: `driverId`, `promoCode`
+    (`null` без промокоду). Вихід:
+    - `benefit` — доступна пільга водія (`grantId`, `kind`: `welcome` або `birthday`, `freeMinutes`) або `null`;
+      за кількох пільг — з найбільшим `freeMinutes`, за рівності — з найближчим кінцем дії;
+    - `promo` — чинний промокод (`promoCodeId`, `discountPercent`) або `null`; `promoValid` = `false`, якщо
+      промокод передано, але він невідомий, недійсний на поточний момент або вичерпаний;
+    - `availablePoints` — MAX(0; баланс балів мінус зарезервовані); баланс може бути від'ємним (SRS-FUN-LOY.07).
+
+    Гроші рахує Booking: пільга = вартість перших `freeMinutes` хвилин періоду за тарифом бронювання, але не
+    більше `base`; знижка промокоду = `base` × `discountPercent` / 100; обидві округлюються до 0,01.
+    Застосовується більша з них, за рівності — пільга. Вид пільги відображається так: `welcome` →
+    `welcome_benefit`, `birthday` → `birthday_benefit`.
+  contact:
+    name: ParkOver
+    url: https://github.com/totalbyte/F2-diploma-project
+  license:
+    name: Усі права захищено (навчальний проєкт)
+    url: https://github.com/totalbyte/F2-diploma-project
+servers:
+  - url: http://localhost:8080/api/v1
+    description: local — Docker Compose, API Gateway
+    x-internal: true
+  - url: https://{host}/api/v1
+    description: staging — демонстраційне середовище (Azure Container Apps), API Gateway
+    x-internal: false
+    variables:
+      host:
+        default: parkover.example
+        description: Доменне ім'я API Gateway демонстраційного середовища
+security:
+  - bearerAuth: []
+tags:
+  - name: Bookings
+    description: Бронювання місць (Booking Service)
+  - name: DebtRepayments
+    description: Окреме погашення заборгованості (Booking Service)
+  - name: Payments
+    description: Платежі LiqPay (Payment Service)
+  - name: PaymentProviderCallbacks
+    description: Сповіщення від LiqPay (Payment Service)
+paths:
+  /bookings:
+    post:
+      tags: [Bookings]
+      operationId: createBooking
+      summary: Створити бронювання
+      description: |
+        Створює бронювання в стані `pending_payment` і запускає сагу оплати (SRS-FUN-BKG.01, SAG.01).
+        Ціна фіксується за чинним тарифом (BKG.04); до неї застосовується одна найбільша пільга або знижка
+        промокоду, а бали покривають не більше 50 % вартості після знижки, тобто `price.base` − `price.discount`
+        (LOY.05, SRS-PAR-39).
+
+        - `kind: immediate` — паркування «зараз». Оплачений період — [`confirmedAt`; `confirmedAt` +
+          `durationMinutes`), де `confirmedAt` = min(час оплати за даними LiqPay, `createdAt` + 5 хв); затримка
+          доставки сповіщення не зсуває початок. До підтвердження місце зарезервоване на [`createdAt`;
+          `createdAt` + `durationMinutes` + 5 хв), значення `startsAt` і `endsAt` попередні. Тривалість від
+          15 хв; межа оплати `createdAt` + 5 хв. Після оплати паркувальна сесія створюється автоматично.
+        - `kind: advance` — завчасне бронювання: `startsAt` не раніше поточного моменту і не пізніше ніж
+          через 7 діб (SRS-PAR-23), тривалість від 60 хв; межа оплати `createdAt` + 10 хв (SRS-PAR-21).
+
+        Межа оплати бронювання одна: Booking передає її Payment у команді створення платежу, вона стає
+        `Payment.expiresAt` і параметром `expired_date` форми LiqPay, а `paymentDeadline` бронювання дорівнює
+        їй з моменту створення бронювання.
+
+        Тривалість — від мінімуму до 24 год із кроком 15 хв (SRS-PAR-22). Між бронюваннями одного місця
+        діє буфер 15 хв. Бронювання переходить у `expired` під час компенсації саги: платіж `failed` (лише після
+        звірки, див. `receiveLiqPayCallback`), відмова або розбіжність резерву Loyalty, тайм-аут кроку саги. Межа
+        оплати не завершує бронювання сама: до звірки платежу бронювання лишається `pending_payment`.
+
+        **Оплата.** Сума до сплати = вартість бронювання + борги, додані через `settleDebts`. Якщо вона
+        дорівнює 0,00 UAH (пільга покриває всю вартість і боргів немає), платіж не створюється: `paymentId` =
+        `null`, `paymentState` = `not_required`, а бронювання переходить у `confirmed` асинхронно, щойно Loyalty
+        підтвердить резерв пільги (зазвичай за секунди; PWA опитує `GET /bookings/{bookingId}`). Інакше відповідь містить `paymentId`
+        і `paymentState: creating`; PWA опитує `GET /bookings/{bookingId}` до `paymentState: awaiting_payment`
+        і лише тоді отримує форму оплати через `GET /payments/{paymentId}`. Бронювання стає `confirmed` після
+        оплати всього платежу, зокрема рядків боргу.
+
+        **Пільги й бали.** Доступну пільгу (у хвилинах), відсоток знижки промокоду й доступні бали Booking
+        отримує синхронним запитом до Loyalty (див. «Внутрішні повідомлення») і сам переводить їх у гроші:
+        невідомий, недійсний або вичерпаний промокод → `422 PROMO_CODE_INVALID`; `pointsToUse` > 0 і доступних
+        балів менше за `pointsToUse` → `422 INSUFFICIENT_POINTS` (без балів від'ємний баланс бронюванню не заважає); понад 50 % від `price.base` − `price.discount` →
+        `422 POINTS_LIMIT_EXCEEDED`. Якщо Loyalty недоступна → `503 UPSTREAM_UNAVAILABLE`, тайм-аут →
+        `504 UPSTREAM_TIMEOUT`; бронювання не створюється, а відповідь за ключем ідемпотентності не зберігається.
+        Після створення бронювання сага резервує саме вибрану пільгу або промокод і бали командою
+        `ReserveBenefits`; якщо резерв не збігається з розрахунком за сумою знижки, її джерелом або балами
+        (стан Loyalty змінився між запитом і резервом), сага компенсується і бронювання переходить у `expired`.
+
+        **Заборгованість.** За наявності відкритих боргів бронювання можливе лише з `settleDebts: true`: борги
+        додаються до платежу окремими рядками (BKG.07, BKG.08); без прапорця → `402 OUTSTANDING_DEBT`. Один
+        платіж містить не більше 99 боргів; якщо відкритих боргів більше → `422 DEBT_LIMIT_EXCEEDED`, і водій
+        спершу погашає їх через `createDebtRepayment`. Якщо борги вже заблоковані іншим незавершеним платежем →
+        `409 DEBTS_ALREADY_IN_PAYMENT`; розширення `paymentId` завжди вказує на цей платіж, навіть якщо Payment
+        його ще не створив (тоді `getPayment` тимчасово повертає `404`).
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateBookingRequest'
+            examples:
+              advance:
+                summary: Завчасне бронювання на 2 год з балами
+                value:
+                  kind: advance
+                  spotId: 0193a5b2-7c1e-7d40-9b2a-3f6e8c1d2a10
+                  vehicleId: 0193a5b2-7c1e-7d40-9b2a-3f6e8c1d2a11
+                  startsAt: '2026-12-10T14:00:00Z'
+                  durationMinutes: 120
+                  pointsToUse: 50
+              immediate:
+                summary: Паркування «зараз» на 45 хв
+                value:
+                  kind: immediate
+                  spotId: 0193a5b2-7c1e-7d40-9b2a-3f6e8c1d2a10
+                  vehicleId: 0193a5b2-7c1e-7d40-9b2a-3f6e8c1d2a11
+                  durationMinutes: 45
+      responses:
+        '201':
+          description: Бронювання створено
+          headers:
+            Location:
+              $ref: '#/components/headers/Location'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Booking'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '402':
+          $ref: '#/components/responses/PaymentRequired'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/UnprocessableContent'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        5XX:
+          $ref: '#/components/responses/ServerError'
+    get:
+      tags: [Bookings]
+      operationId: listBookings
+      summary: Список бронювань водія
+      description: Повертає бронювання водія від найновішого; курсорна пагінація.
+      parameters:
+        - name: status
+          in: query
+          required: false
+          description: Фільтр за станом бронювання
+          schema:
+            $ref: '#/components/schemas/BookingStatus'
+        - name: limit
+          in: query
+          required: false
+          description: Кількість елементів на сторінці
+          schema:
+            type: integer
+            format: int32
+            minimum: 1
+            maximum: 50
+            default: 20
+        - name: cursor
+          in: query
+          required: false
+          description: Непрозорий курсор з поля `nextCursor` попередньої сторінки
+          schema:
+            type: string
+            maxLength: 512
+            pattern: '^[A-Za-z0-9_-]+$'
+      responses:
+        '200':
+          description: Сторінка бронювань
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookingPage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        5XX:
+          $ref: '#/components/responses/ServerError'
+  /bookings/{bookingId}:
+    parameters:
+      - $ref: '#/components/parameters/BookingId'
+    get:
+      tags: [Bookings]
+      operationId: getBooking
+      summary: Отримати бронювання
+      description: |
+        Стан бронювання, зокрема готовність платежу (`paymentState`) після створення та результат оплати.
+        Чужий або неіснуючий ресурс → `404 BOOKING_NOT_FOUND`.
+      responses:
+        '200':
+          description: Бронювання
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Booking'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        5XX:
+          $ref: '#/components/responses/ServerError'
+  /bookings/{bookingId}/cancellation-quote:
+    parameters:
+      - $ref: '#/components/parameters/BookingId'
+    get:
+      tags: [Bookings]
+      operationId: getCancellationQuote
+      summary: Розрахувати умови скасування
+      description: |
+        Безпечна операція: показує, що водій отримає при скасуванні зараз, не змінюючи стан. Моменти
+        порівнюються за серверним часом UTC. Правило (SRS v1.2):
+
+        `kind: advance`:
+        - не пізніше ніж за 1 год до `startsAt` (межа включна) — політика `early`: 100 % грошей і балів,
+          пільга повертається з початковим строком дії, використання промокоду анулюється;
+        - пізніше, але до `startsAt` — політика `late`: 50 % грошей (округлення за SRS-PAR-33), 50 % балів
+          (округлення вниз), пільга не повертається, промокод вважається використаним;
+        - з `startsAt` — скасування недоступне (`BOOKING_ALREADY_STARTED`).
+
+        `kind: immediate` (`startsAt` = `confirmedAt`):
+        - протягом 5 хв після `confirmedAt` — політика `immediate_window`: умови як для `early`;
+        - після цього — скасування недоступне (`BOOKING_ALREADY_STARTED`).
+
+        Стан `pending_payment` (обидва `kind`) — політика `unpaid`: грошового повернення немає (оплати не було),
+        резерв балів, пільги й промокоду знімається. Розрахунок дійсний до `validUntil`.
+
+        Бронювання з продовженням (у стані `pending_payment` або `confirmed`) не скасовується →
+        `notCancellableReason: BOOKING_NOT_CANCELLABLE`. Продовження оформлюється лише під час паркувальної сесії
+        (SRS-FUN-SES.03), тому правило перевіряється після перевірки початку: для `advance` раніше спрацьовує
+        `BOOKING_ALREADY_STARTED`, а для `immediate` воно діє у 5-хвилинному вікні.
+      responses:
+        '200':
+          description: Умови скасування
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CancellationQuote'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        5XX:
+          $ref: '#/components/responses/ServerError'
+  /bookings/{bookingId}/cancellation:
+    parameters:
+      - $ref: '#/components/parameters/BookingId'
+    post:
+      tags: [Bookings]
+      operationId: cancelBooking
+      summary: Скасувати бронювання
+      description: |
+        Скасовує бронювання до його початку (SRS-FUN-BKG.06) за правилом, описаним у `getCancellationQuote`,
+        зокрема `409 BOOKING_NOT_CANCELLABLE` для бронювання з продовженням. Результат зберігається й повертається
+        операцією `getCancellation`.
+        Тіло містить політику, яку водій побачив у `getCancellationQuote` і підтвердив. Якщо поточна політика
+        інша (наприклад, межа «за 1 год до початку» вже минула) → `409 CANCELLATION_TERMS_CHANGED`, розширення
+        `quote` містить актуальний `CancellationQuote`; стан бронювання не змінюється.
+
+        Операція ідемпотентна: повторний виклик для вже скасованого водієм бронювання повертає `200` зі
+        збереженим результатом незалежно від тіла. Бронювання в стані `pending_payment` скасовується без грошового
+        повернення, форма оплати платежу стає недоступною (`checkout` = `null`); якщо оплата все ж надійде,
+        кошти повертаються автоматично (SRS-FUN-SAG.05). Повернення коштів виконується асинхронно (команда
+        RefundRequested для Payment); його стан — у `Payment.refunds`. Конфлікт паралельної зміни бронювання →
+        `409 CONCURRENT_MODIFICATION`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CancelBookingRequest'
+            examples:
+              early:
+                summary: Скасування за політикою early
+                value:
+                  acceptedPolicy: early
+      responses:
+        '200':
+          description: Бронювання скасовано
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Cancellation'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        5XX:
+          $ref: '#/components/responses/ServerError'
+    get:
+      tags: [Bookings]
+      operationId: getCancellation
+      summary: Отримати результат скасування
+      description: |
+        Безпечне читання результату скасування водієм (`cancelReason: driver`): умови та стан передачі
+        повернення. Бронювання не скасоване водієм (зокрема скасоване системою або `expired`) →
+        `404 CANCELLATION_NOT_FOUND`; повернення в таких випадках видно в `Payment.refunds` (підстави
+        `late_payment`, `incident`, `provider_reversal`). Чуже або неіснуюче бронювання → `404 BOOKING_NOT_FOUND`.
+      responses:
+        '200':
+          description: Результат скасування
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Cancellation'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        5XX:
+          $ref: '#/components/responses/ServerError'
+  /debt-repayments:
+    post:
+      tags: [DebtRepayments]
+      operationId: createDebtRepayment
+      summary: Погасити заборгованість окремим платежем
+      description: |
+        Створює платіж на відкриті борги водія (SRS-FUN-BKG.08, варіант «окремий платіж»): не більше 99 найстаріших
+        боргів, решта лишається відкритою для наступного погашення. Тіла запиту немає:
+        перелік боргів сервер визначає за `sub`, тож оплатити чужий борг неможливо. Booking спершу блокує борги
+        (стан `in_payment`), потім надсилає Payment команду створення платежу. Межа оплати — 10 хв від створення
+        платежу (`Payment.expiresAt`). Немає відкритих боргів → `422 NO_OPEN_DEBTS`; борги вже в незавершеному
+        платежі → `409 DEBTS_ALREADY_IN_PAYMENT`, розширення `paymentId` завжди вказує на цей платіж. Платіж
+        створюється асинхронно: до його створення
+        `GET /payments/{paymentId}` повертає `404`, тому PWA повторює запит з інтервалом 1 с протягом не більше
+        30 с, після чого показує помилку й пропонує повторити. Якщо платіж не створено за 60 с, сага погашення
+        завершується за тайм-аутом і Booking знімає блокування боргів (`in_payment` → `open`), тож повторний
+        `createDebtRepayment` можливий. Команда створення платежу містить `notAfter` (момент тайм-ауту саги):
+        Payment відкидає прострочену команду, тож ті самі борги не можуть потрапити у два платежі; якщо подія
+        «платіж створено» все ж надійде для завершеної саги, Booking скасовує цей платіж.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '201':
+          description: Платіж на погашення створено
+          headers:
+            Location:
+              description: URI платежу на погашення `/payments/{paymentId}` (окремого ресурсу погашення немає)
+              required: true
+              schema:
+                type: string
+                format: uri-reference
+                maxLength: 2048
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DebtRepayment'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/UnprocessableContent'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        5XX:
+          $ref: '#/components/responses/ServerError'
+  /payments/{paymentId}:
+    parameters:
+      - $ref: '#/components/parameters/PaymentId'
+    get:
+      tags: [Payments]
+      operationId: getPayment
+      summary: Отримати платіж і форму оплати
+      description: |
+        Повертає стан платежу, рядки, повернення та, поки платіж очікує оплати, підписані параметри форми LiqPay.
+        PWA відправляє форму методом POST на `checkout.url`; реквізити картки вводяться лише на сторінці LiqPay.
+        Параметр `expired_date` у `data` дорівнює `expiresAt`, тож LiqPay не приймає оплату після TTL.
+
+        Платіж створюється асинхронно; PWA викликає операцію після `Booking.paymentState: awaiting_payment`.
+        Payment повертає платіж лише його платнику: платника (`payerId`) передає Booking у команді створення
+        платежу, і він має збігатися з `sub`. Невідомий або чужий платіж → `404 PAYMENT_NOT_FOUND` (Payment не
+        розрізняє ці випадки).
+
+        `checkout` дорівнює `null`, якщо платіж не в стані `pending`, межу оплати `expiresAt` вже досягнуто або
+        форму закрито командою Booking (скасування бронювання чи компенсація саги). Форму, яку PWA вже отримала,
+        відкликати неможливо: оплата закритого платежу обробляється як пізня, і кошти повертаються автоматично
+        (підстава `late_payment`).
+      responses:
+        '200':
+          description: Платіж
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Payment'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        5XX:
+          $ref: '#/components/responses/ServerError'
+  /payments/liqpay/callback:
+    post:
+      tags: [PaymentProviderCallbacks]
+      operationId: receiveLiqPayCallback
+      summary: Прийняти сповіщення LiqPay
+      description: |
+        Сервер-сервер виклик LiqPay на `server_url` платежу (SRS-FUN-PAY.02–PAY.04). JWT не застосовується:
+        автентичність підтверджує `signature = base64(hash(private_key + data + private_key))`. Документація LiqPay
+        у тексті вказує SHA3-256, а в прикладах коду — SHA-1; алгоритм фіксується перевіркою в sandbox.
+        Підпис порівнюється в константному часі.
+
+        **Звірка вмісту.** Після перевірки підпису Payment звіряє `data`: `public_key` збігається з ключем
+        мерчанта поточного середовища (ключі sandbox і production різні, тож sandbox-сповіщення в production
+        відхиляються), `order_id` відомий, `amount` і `currency` збігаються зі збереженим платежем. `amount`
+        десеріалізується в `decimal` і порівнюється після округлення до 0,01. Розбіжність або невідомий
+        `order_id` при валідному підписі → `200` і інцидент для оператора; стан платежу не змінюється.
+
+        **Інциденти.** Інцидент — запис Payment для оператора з кодом, сумою, станом (`open`, `resolved`) і рішенням;
+        разом із ним у журнал аудиту передається подія.
+
+        **Коди відповіді.** `400` — лише відсутні поля, некоректні base64 чи JSON у `data` або невалідний підпис
+        (подія безпеки в журналі аудиту). Сповіщення з валідним підписом отримує `200`, щоб LiqPay не
+        повторював його, зокрема за помилки даних (відсутнє поле, невідомий `order_id`, розбіжність суми) — тоді
+        створюється інцидент. Виняток — збій інфраструктури Payment (недоступна БД, транзакцію відкочено):
+        `500`, і LiqPay повторить сповіщення; повтор безпечний, бо ключ дедуплікації записується в тій самій
+        транзакції, що й обробка. Тіло понад 32 КіБ → `413` від API Gateway.
+
+        **Переходи стану.** Повторне сповіщення не змінює стан (PAY.03): дубль визначається за (`order_id`,
+        `status`), а для `reversed` — за (`order_id`, `status`, `refund_amount`, `refund_date_last`), тож
+        наступне повернення за тим самим платежем не відкидається. Перед складанням ключа `refund_date_last`
+        приводиться до RFC 3339 UTC, тож число й рядок з тим самим моментом дають один ключ. Проміжні статуси LiqPay залишають платіж у
+        стані `pending`. `success` → `paid`. Пізня оплата визначається часом оплати за даними LiqPay (`end_date`
+        для статусу `success`), а не моментом надходження сповіщення:
+        - оплата до `expiresAt` → `paid` і підтвердження бронювання (для `immediate` — `confirmedAt` за
+          правилом `createBooking`), навіть якщо платіж уже `failed`. Якщо бронювання вже `expired`, воно
+          повертається в `confirmed` лише за вільного місця (те саме обмеження перетину періодів); інакше —
+          автоматичне повернення з підставою `late_payment` і сповіщення оператору;
+        - оплата після `expiresAt` або оплата закритого платежу (бронювання скасовано чи сагу компенсовано до
+          оплати) → `paid`, далі автоматичне повернення з підставою `late_payment` (SRS-FUN-SAG.05).
+
+        **Повернення (`reversed`).** LiqPay встановлює `reversed` для будь-якого повернення, зокрема
+        ініційованого ParkOver (`action=refund`). Payment звіряє `refund_amount` (сума повернень за платежем) із
+        сумою власних `Refund` у стані `succeeded` і попередніх повернень поза системою; лише залишок понад них
+        обробляється як повернення поза системою — записи `refunds` з підставою `provider_reversal` і статусом
+        `succeeded`. Якщо за платежем є власне повернення в стані `requested`, сповіщення автоматично не
+        розподіляється: залишок, що не дорівнює сумі незавершених власних повернень, стає інцидентом, а рішення
+        оператор фіксує внутрішньою командою (той самий розподіл під окремим ключем дедуплікації). Чи надсилає LiqPay callback для
+        `action=refund` і чи є `refund_amount` накопичувальною сумою, фіксується перевіркою в sandbox. Оператори
+        повертають кошти лише через ParkOver (підстава `incident`), а не в кабінеті мерчанта LiqPay, тож
+        повернення поза системою означає оскарження платежу водієм.
+
+        Власне повернення переходить `requested` → `succeeded` або `failed` за синхронною відповіддю
+        `action=refund` (тайм-аут 10 с, SRS-PAR-50); ідентифікатор повернення LiqPay зберігається в
+        `liqpay_refund_id`. LiqPay розрізняє повернення одного платежу лише за сумою, тому власні повернення
+        одного платежу виконуються по черзі: наступне починається після завершення попереднього.
+        `action=refund` для одного повернення викликається не більше одного разу: за
+        тайм-аутом чи мережевою помилкою результат невідомий, повернення лишається `requested`, а Payment
+        звіряє його запитом стану з експоненційною затримкою (не більше 5 спроб, SRS-NFR-REL-03), далі —
+        інцидент для оператора. Звірка порівнює накопичувальну суму повернень за платежем у LiqPay із сумою
+        успішних власних повернень і повернень поза системою плюс сума поточного повернення. Поки результат
+        повернення невідомий, наступні повернення платежу чекають; якщо очікування затягується, створюється
+        інцидент. Фактичний результат оператор фіксує в ParkOver (внутрішня команда), після чого черга
+        продовжується. Повторну спробу відхиленого повернення оператор також запускає командою. Власне повернення, відхилене LiqPay через уже виконане повернення поза системою,
+        → `failed` і інцидент для оператора.
+
+        **Розподіл і наслідки повернення поза системою.** Сума розподіляється спершу на рядки `debt` (у порядку
+        створення), далі на рядок `booking`, потім на рядки `booking_extension`; на кожен рядок не більше `amount`
+        − `refundedAmount`. Нерозподілений надлишок → інцидент для оператора без автоматичного боргу. Booking
+        отримує подію (повторна доставка відкидається за ідентифікатором повернення):
+        - рядок `debt`, якщо борг сплачено саме цим платежем: повне повернення рядка відновлює борг (`paid` → `open`,
+          подія `reopened` в історії боргу), часткове — стає новим боргом на повернену суму;
+        - повернена частина рядка `booking` або `booking_extension` чинного (`confirmed`) чи завершеного
+          (`completed`) бронювання стає новим боргом водія (джерело `payment_reversal`); бронювання лишається
+          чинним, якщо воно вже почалося або повернено лише частину рядка;
+        - повне повернення рядка `booking` до початку бронювання → бронювання скасовується
+          (`cancelReason: payment_reversed`) без боргу; бали, пільга й промокод повертаються за правилом
+          політики `early`;
+        - в інших випадках (за бронюванням зареєстровано інцидент, бронювання скасоване чи прострочене, борг
+          сплачено іншим платежем) борг автоматично не створюється: рішення приймає оператор.
+
+        Новий борг блокує бронювання (`402 OUTSTANDING_DEBT`), доки водій його не погасить; оператор отримує
+        сповіщення і може списати борг.
+
+        **Звірка платежів.** Платіж переходить із `pending` у `failed` лише після звірки: через 60 с після
+        `expiresAt` Payment запитує стан у LiqPay (`action=status`) і фіксує `failed` за відсутності успішної
+        оплати. Так само звіряються платежі, сповіщення для яких втрачено, і платежі (зокрема `failed`), сповіщення
+        про успішну оплату яких містило час оплати в нерозпізнаному форматі.
+
+        **API Gateway.** Маршрут виключено з політики JWT; окремий розділ обмежувача частоти з більшою квотою,
+        ніж для інших анонімних запитів; обмеження розміру тіла 32 КіБ.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/LiqPayCallbackForm'
+      responses:
+        '200':
+          description: Сповіщення прийнято (зокрема повторне). Тіла немає.
+        '400':
+          description: Відсутні поля, некоректні base64 чи JSON у `data` або невалідний підпис
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        5XX:
+          $ref: '#/components/responses/ServerError'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        Access token OpenIddict (JWT, ES256, строк дії ≤ 15 хв); перевірка за RFC8725 (JWT Best Current Practices). Ключі підпису — JWKS з discovery
+        `/.well-known/openid-configuration` Identity Service. Усі операції з цією схемою вимагають роль `driver`
+        (claim `role`); токен без ролі → `403 ROLE_REQUIRED`.
+  parameters:
+    BookingId:
+      name: bookingId
+      in: path
+      required: true
+      description: Ідентифікатор бронювання
+      schema:
+        type: string
+        format: uuid
+        maxLength: 36
+    PaymentId:
+      name: paymentId
+      in: path
+      required: true
+      description: Ідентифікатор платежу з відповіді `createBooking` або `createDebtRepayment`
+      schema:
+        type: string
+        format: uuid
+        maxLength: 36
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: |
+        Унікальний ключ запиту, згенерований клієнтом (рекомендовано UUID); зберігається 24 год.
+        Передається без лапок (відхилення від Structured Field у draft-ietf-httpapi-idempotency-key-header).
+      schema:
+        type: string
+        minLength: 16
+        maxLength: 64
+        pattern: '^[A-Za-z0-9_-]+$'
+  headers:
+    Location:
+      description: URI створеного ресурсу
+      required: true
+      schema:
+        type: string
+        format: uri-reference
+        maxLength: 2048
+    RetryAfter:
+      description: Кількість секунд до повторного запиту
+      required: true
+      schema:
+        type: integer
+        format: int32
+        minimum: 1
+        maximum: 3600
+    WwwAuthenticate:
+      description: Схема та причина відмови автентифікації (RFC 6750)
+      required: true
+      schema:
+        type: string
+        maxLength: 512
+        pattern: '^Bearer( .+)?$'
+  responses:
+    BadRequest:
+      description: Запит не відповідає схемі (`VALIDATION_FAILED`, `IDEMPOTENCY_KEY_MISSING`)
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ValidationProblemDetails'
+    Unauthorized:
+      description: Токен відсутній, прострочений або невалідний
+      headers:
+        WWW-Authenticate:
+          $ref: '#/components/headers/WwwAuthenticate'
+    PaymentRequired:
+      description: |
+        Є заборгованість; бронювання можливе лише з `settleDebts` = true (`OUTSTANDING_DEBT`, SRS-FUN-BKG.07).
+        Розширення `debtTotal` — загальна сума відкритих боргів. Борг виникає з донарахування за перевищення часу
+        або з повернення платежу поза системою (правило зафіксовано в умовах користування сервісом)
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    Forbidden:
+      description: Токен не має ролі `driver` (`ROLE_REQUIRED`)
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    NotFound:
+      description: Ресурс не знайдено або він належить іншому користувачеві
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    Conflict:
+      description: |
+        Конфлікт стану ресурсу або паралельний запит (`SPOT_UNAVAILABLE`, `ACTIVE_BOOKING_LIMIT`,
+        `BOOKING_ALREADY_STARTED`, `BOOKING_NOT_CANCELLABLE`, `CANCELLATION_TERMS_CHANGED`,
+        `DEBTS_ALREADY_IN_PAYMENT`, `CONCURRENT_MODIFICATION`, `IDEMPOTENCY_REQUEST_IN_PROGRESS`)
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    PayloadTooLarge:
+      description: Тіло запиту перевищує ліміт API Gateway (`PAYLOAD_TOO_LARGE`)
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    UnsupportedMediaType:
+      description: Непідтримуваний `Content-Type`
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    UnprocessableContent:
+      description: Запит синтаксично коректний, але порушує бізнес-правило
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    TooManyRequests:
+      description: Перевищено ліміт частоти запитів (`RATE_LIMITED`)
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    ServerError:
+      description: |
+        Внутрішня помилка сервісу (500, `INTERNAL_ERROR`); 502/503 — сервіс або його синхронна залежність
+        (наприклад, Loyalty для `createBooking`) недоступні чи немає здорових екземплярів (`UPSTREAM_UNAVAILABLE`);
+        504 — тайм-аут (`UPSTREAM_TIMEOUT`). Коди 502/503/504 формує API Gateway або сервіс, що не дочекався
+        залежності
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+  schemas:
+    ErrorCode:
+      type: string
+      description: |
+        Довідковий перелік відомих значень `ProblemDetails.code` (для валідації відповідей не використовується;
+        перелік може розширюватися):
+        `VALIDATION_FAILED` (400), `IDEMPOTENCY_KEY_MISSING` (400), `INVALID_SIGNATURE` (400),
+        `MALFORMED_CALLBACK` (400), `OUTSTANDING_DEBT` (402), `ROLE_REQUIRED` (403),
+        `BOOKING_NOT_FOUND` (404), `PAYMENT_NOT_FOUND` (404), `CANCELLATION_NOT_FOUND` (404, бронювання не
+        скасоване водієм), `ROUTE_NOT_FOUND` (404, API Gateway),
+        `METHOD_NOT_ALLOWED` (405), `SPOT_UNAVAILABLE` (409, перетин з іншим бронюванням або буфером),
+        `ACTIVE_BOOKING_LIMIT` (409, SRS-PAR-24), `BOOKING_ALREADY_STARTED` (409), `BOOKING_NOT_CANCELLABLE` (409),
+        `CANCELLATION_TERMS_CHANGED` (409), `DEBTS_ALREADY_IN_PAYMENT` (409), `CONCURRENT_MODIFICATION` (409,
+        конфлікт версії агрегата), `IDEMPOTENCY_REQUEST_IN_PROGRESS` (409), `PAYLOAD_TOO_LARGE` (413),
+        `UNSUPPORTED_MEDIA_TYPE` (415), `SPOT_NOT_FOUND` (422),
+        `SPOT_NOT_BOOKABLE` (422, безкоштовний або неактивний майданчик), `VEHICLE_NOT_FOUND` (422, автомобіля немає
+        серед активних автомобілів водія в репліці Booking; щойно доданий автомобіль з'являється за кілька секунд),
+        `INVALID_START` (422, початок у минулому або далі горизонту), `LOT_PAYMENT_TYPE_CHANGE` (422, бронювання
+        перетинає дату зміни типу оплати), `INSUFFICIENT_POINTS` (422), `POINTS_LIMIT_EXCEEDED` (422, понад 50 % вартості після знижки),
+        `PROMO_CODE_INVALID` (422), `NO_OPEN_DEBTS` (422), `DEBT_LIMIT_EXCEEDED` (422, понад 99 відкритих боргів для
+        одного платежу), `IDEMPOTENCY_KEY_REUSED` (422), `RATE_LIMITED` (429),
+        `INTERNAL_ERROR` (500), `UPSTREAM_UNAVAILABLE` (502, 503), `UPSTREAM_TIMEOUT` (504).
+      enum:
+        - VALIDATION_FAILED
+        - IDEMPOTENCY_KEY_MISSING
+        - INVALID_SIGNATURE
+        - MALFORMED_CALLBACK
+        - OUTSTANDING_DEBT
+        - ROLE_REQUIRED
+        - BOOKING_NOT_FOUND
+        - PAYMENT_NOT_FOUND
+        - CANCELLATION_NOT_FOUND
+        - ROUTE_NOT_FOUND
+        - METHOD_NOT_ALLOWED
+        - SPOT_UNAVAILABLE
+        - ACTIVE_BOOKING_LIMIT
+        - BOOKING_ALREADY_STARTED
+        - BOOKING_NOT_CANCELLABLE
+        - CANCELLATION_TERMS_CHANGED
+        - DEBTS_ALREADY_IN_PAYMENT
+        - CONCURRENT_MODIFICATION
+        - IDEMPOTENCY_REQUEST_IN_PROGRESS
+        - PAYLOAD_TOO_LARGE
+        - UNSUPPORTED_MEDIA_TYPE
+        - SPOT_NOT_FOUND
+        - SPOT_NOT_BOOKABLE
+        - VEHICLE_NOT_FOUND
+        - INVALID_START
+        - LOT_PAYMENT_TYPE_CHANGE
+        - INSUFFICIENT_POINTS
+        - POINTS_LIMIT_EXCEEDED
+        - PROMO_CODE_INVALID
+        - NO_OPEN_DEBTS
+        - DEBT_LIMIT_EXCEEDED
+        - IDEMPOTENCY_KEY_REUSED
+        - RATE_LIMITED
+        - INTERNAL_ERROR
+        - UPSTREAM_UNAVAILABLE
+        - UPSTREAM_TIMEOUT
+    ProblemDetails:
+      type: object
+      description: Опис помилки за RFC 9457; клієнт ігнорує невідомі розширення
+      required: [type, title, status, code]
+      properties:
+        type:
+          type: string
+          format: uri-reference
+          maxLength: 2048
+          default: about:blank
+        title:
+          type: string
+          maxLength: 256
+        status:
+          type: integer
+          format: int32
+          minimum: 400
+          maximum: 599
+        detail:
+          type: string
+          maxLength: 2048
+        instance:
+          type: string
+          format: uri-reference
+          maxLength: 2048
+        code:
+          description: |
+            Машинозчитуваний код. Перелік відкритий: відомі значення — `ErrorCode`, будь-який інший код
+            відповідає шаблону і обробляється клієнтом за `status`
+          anyOf:
+            - $ref: '#/components/schemas/ErrorCode'
+            - type: string
+              maxLength: 64
+              pattern: '^[A-Z][A-Z0-9_]*$'
+          examples: [SPOT_UNAVAILABLE]
+        traceId:
+          type: string
+          description: |
+            trace-id W3C Trace Context (32 hex). Сервіси записують `Activity.Current.TraceId.ToHexString()` у
+            `CustomizeProblemDetails` замість типового значення `traceparent`
+          maxLength: 32
+          pattern: '^[0-9a-f]{32}$'
+        paymentId:
+          type: string
+          format: uuid
+          maxLength: 36
+          description: |
+            Розширення для `DEBTS_ALREADY_IN_PAYMENT` — незавершений платіж, у якому заблоковано борги; присутнє
+            завжди, навіть якщо Payment ще не створив платіж (тоді `getPayment` тимчасово повертає `404`)
+        quote:
+          $ref: '#/components/schemas/CancellationQuote'
+          description: Розширення для `CANCELLATION_TERMS_CHANGED` — актуальний розрахунок скасування
+        debtTotal:
+          $ref: '#/components/schemas/Money'
+          description: Розширення для `OUTSTANDING_DEBT` — загальна сума відкритих боргів водія
+      allOf:
+        - if:
+            properties:
+              code:
+                const: DEBTS_ALREADY_IN_PAYMENT
+            required: [code]
+          then:
+            required: [paymentId]
+            properties:
+              paymentId:
+                type: string
+                format: uuid
+                maxLength: 36
+        - if:
+            properties:
+              code:
+                const: CANCELLATION_TERMS_CHANGED
+            required: [code]
+          then:
+            required: [quote]
+            properties:
+              quote:
+                type: object
+        - if:
+            properties:
+              code:
+                const: OUTSTANDING_DEBT
+            required: [code]
+          then:
+            required: [debtTotal]
+            properties:
+              debtTotal:
+                type: object
+      examples:
+        - type: about:blank
+          title: Місце зайняте на вибраний період
+          status: 409
+          code: SPOT_UNAVAILABLE
+          traceId: 4bf92f3577b34da6a3ce929d0e0e4736
+    ValidationProblemDetails:
+      description: Problem Details з переліком помилок валідації за полями
+      allOf:
+        - $ref: '#/components/schemas/ProblemDetails'
+        - type: object
+          required: [errors]
+          properties:
+            errors:
+              type: object
+              maxProperties: 50
+              additionalProperties:
+                type: array
+                maxItems: 20
+                items:
+                  type: string
+                  maxLength: 512
+      examples:
+        - type: about:blank
+          title: Запит не відповідає схемі
+          status: 400
+          code: VALIDATION_FAILED
+          traceId: 4bf92f3577b34da6a3ce929d0e0e4736
+          errors:
+            durationMinutes: [Значення має бути кратним 15]
+    Money:
+      type: object
+      description: Грошова сума в UAH; рядок, щоб уникнути втрати точності при перетворенні в число з плаваючою комою
+      required: [amount, currency]
+      properties:
+        amount:
+          type: string
+          pattern: '^(0|[1-9][0-9]{0,9})\.[0-9]{2}$'
+          maxLength: 13
+          examples: ['120.50']
+        currency:
+          type: string
+          enum: [UAH]
+    BookingKind:
+      type: string
+      description: '`immediate` — паркування «зараз»; `advance` — завчасне бронювання'
+      enum: [immediate, advance]
+    BookingStatus:
+      type: string
+      description: Стан бронювання
+      enum: [pending_payment, confirmed, cancelled, expired, completed]
+    CreateBookingRequest:
+      description: Запит на бронювання; схема залежить від `kind`
+      oneOf:
+        - $ref: '#/components/schemas/CreateImmediateBookingRequest'
+        - $ref: '#/components/schemas/CreateAdvanceBookingRequest'
+      discriminator:
+        propertyName: kind
+        mapping:
+          immediate: '#/components/schemas/CreateImmediateBookingRequest'
+          advance: '#/components/schemas/CreateAdvanceBookingRequest'
+    BookingRequestBase:
+      type: object
+      required: [kind, spotId, vehicleId, durationMinutes]
+      properties:
+        kind:
+          $ref: '#/components/schemas/BookingKind'
+        spotId:
+          type: string
+          format: uuid
+          maxLength: 36
+        vehicleId:
+          type: string
+          format: uuid
+          maxLength: 36
+          description: Автомобіль із профілю водія
+        durationMinutes:
+          type: integer
+          format: int32
+          minimum: 15
+          maximum: 1440
+          multipleOf: 15
+        pointsToUse:
+          type: integer
+          format: int32
+          minimum: 0
+          maximum: 100000
+          default: 0
+          description: Бали для оплати (1 бал = 0,10 UAH, SRS-PAR-38)
+        promoCode:
+          type: string
+          minLength: 3
+          maxLength: 32
+          pattern: '^[A-Za-z0-9-]+$'
+        settleDebts:
+          type: boolean
+          default: false
+          description: Додати відкриті борги водія до платежу окремим рядком (SRS-FUN-BKG.08)
+    CreateImmediateBookingRequest:
+      description: Паркування «зараз»; початок визначає сервер
+      allOf:
+        - $ref: '#/components/schemas/BookingRequestBase'
+        - type: object
+          properties:
+            kind:
+              const: immediate
+      unevaluatedProperties: false
+    CreateAdvanceBookingRequest:
+      description: Завчасне бронювання; тривалість від 60 хв
+      allOf:
+        - $ref: '#/components/schemas/BookingRequestBase'
+        - type: object
+          required: [startsAt]
+          properties:
+            kind:
+              const: advance
+            startsAt:
+              type: string
+              format: date-time
+              maxLength: 35
+            durationMinutes:
+              minimum: 60
+      unevaluatedProperties: false
+    BookingPaymentState:
+      type: string
+      description: |
+        Готовність платежу за бронювання (оновлюється подіями саги): `not_required` — сума 0,00 UAH, платіж не
+        створюється; `creating` — команду створення надіслано, платіж ще не створено; `awaiting_payment` —
+        форма доступна в `GET /payments/{paymentId}`; `paid` — оплачено; `failed` — оплату не отримано до
+        `paymentDeadline` (за результатом звірки) або бронювання скасовано до оплати. Значення не зберігається, а обчислюється зі стану
+        саги в такому порядку: немає платежу → `not_required`; остання подія Payment `succeeded` → `paid`;
+        подія `failed` або бронювання `cancelled` чи `expired` → `failed`; подія `created` → `awaiting_payment`;
+        інакше → `creating`.
+      enum: [not_required, creating, awaiting_payment, paid, failed]
+    BookingPrice:
+      type: object
+      description: Розрахунок вартості бронювання, зафіксований під час створення (SRS-FUN-BKG.04)
+      required: [base, discount, discountSource, pointsUsed, pointsDiscount, total]
+      properties:
+        base:
+          $ref: '#/components/schemas/Money'
+        discount:
+          $ref: '#/components/schemas/Money'
+        discountSource:
+          type: [string, 'null']
+          enum: [welcome_benefit, birthday_benefit, promo_code, null]
+        pointsUsed:
+          type: integer
+          format: int32
+          minimum: 0
+          maximum: 100000
+        pointsDiscount:
+          $ref: '#/components/schemas/Money'
+        total:
+          $ref: '#/components/schemas/Money'
+    Booking:
+      type: object
+      required: [id, kind, status, lotId, spotId, vehicleId, startsAt, endsAt, durationMinutes, price, paymentId,
+                 paymentState, paymentDeadline, createdAt, confirmedAt, cancelledAt, cancelReason]
+      description: Бронювання. Nullable-поля завжди присутні у відповіді (значення `null`, а не відсутність поля)
+      properties:
+        id:
+          type: string
+          format: uuid
+          maxLength: 36
+        kind:
+          $ref: '#/components/schemas/BookingKind'
+        status:
+          $ref: '#/components/schemas/BookingStatus'
+        lotId:
+          type: string
+          format: uuid
+          maxLength: 36
+        spotId:
+          type: string
+          format: uuid
+          maxLength: 36
+        vehicleId:
+          type: string
+          format: uuid
+          maxLength: 36
+        startsAt:
+          type: string
+          format: date-time
+          maxLength: 35
+          description: Початок оплаченого періоду; для `immediate` у стані `pending_payment` — попереднє значення
+        endsAt:
+          type: string
+          format: date-time
+          maxLength: 35
+          description: |
+            Кінець оплаченого періоду з урахуванням оплачених продовжень: `startsAt` + `durationMinutes` + тривалість
+            оплачених продовжень. Для `immediate` у стані `pending_payment` — попереднє значення `createdAt` +
+            `durationMinutes` (резерв місця на 5 хв довший, але цей допуск не входить в оплачений період).
+            Продовження, яке ще очікує оплати, до `endsAt` не входить
+        durationMinutes:
+          type: integer
+          format: int32
+          minimum: 15
+          maximum: 1440
+          description: Початкова тривалість із запиту; продовження змінюють лише `endsAt`
+        price:
+          $ref: '#/components/schemas/BookingPrice'
+        paymentId:
+          type: [string, 'null']
+          format: uuid
+          maxLength: 36
+          description: Платіж за бронювання (разом із доданими боргами); `null`, якщо сума до сплати 0,00 UAH.
+            Продовження оплачуються окремими платежами (рядок `booking_extension`); операція продовження
+            (SRS-FUN-SES.03) до цього контракту не входить
+        paymentState:
+          $ref: '#/components/schemas/BookingPaymentState'
+        paymentDeadline:
+          type: [string, 'null']
+          format: date-time
+          maxLength: 35
+          description: |
+            Межа оплати в стані `pending_payment`: `advance` — `createdAt` + 10 хв, `immediate` — `createdAt` + 5 хв.
+            Та сама межа передається Payment і дорівнює `Payment.expiresAt`; `null` в інших станах
+        createdAt:
+          type: string
+          format: date-time
+          maxLength: 35
+        confirmedAt:
+          type: [string, 'null']
+          format: date-time
+          maxLength: 35
+          description: Момент підтвердження; для `immediate` — min(час оплати за даними LiqPay, `createdAt` + 5 хв)
+        cancelledAt:
+          type: [string, 'null']
+          format: date-time
+          maxLength: 35
+        cancelReason:
+          type: [string, 'null']
+          enum: [driver, payment_reversed, ttl, incident, null]
+          description: |
+            `driver` — скасування водієм; `payment_reversed` — повне повернення платежу поза системою до початку
+            бронювання; `ttl` — компенсація саги (стан `expired`); `incident` — скасування оператором за інцидентом
+      if:
+        properties:
+          paymentState:
+            const: not_required
+        required: [paymentState]
+      then:
+        properties:
+          paymentId:
+            type: 'null'
+      else:
+        properties:
+          paymentId:
+            type: string
+            format: uuid
+            maxLength: 36
+    BookingPage:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items:
+          type: array
+          maxItems: 50
+          items:
+            $ref: '#/components/schemas/Booking'
+        nextCursor:
+          type: [string, 'null']
+          maxLength: 512
+          pattern: '^[A-Za-z0-9_-]+$'
+    CancellationPolicy:
+      type: string
+      description: |
+        `early` — `advance`, не пізніше ніж за 1 год до `startsAt`; `immediate_window` — `immediate`, протягом 5 хв
+        після `confirmedAt`; `late` — `advance`, пізніше ніж за 1 год, але до `startsAt`; `unpaid` — бронювання в
+        стані `pending_payment`.
+      enum: [early, immediate_window, late, unpaid]
+    CancellationTerms:
+      type: object
+      required: [policy, moneyRefund, pointsReturned, benefitReturned, promoCodeReleased]
+      properties:
+        policy:
+          $ref: '#/components/schemas/CancellationPolicy'
+        moneyRefund:
+          $ref: '#/components/schemas/Money'
+        pointsReturned:
+          type: integer
+          format: int32
+          minimum: 0
+          maximum: 100000
+        benefitReturned:
+          type: boolean
+        promoCodeReleased:
+          type: boolean
+      if:
+        properties:
+          policy:
+            const: unpaid
+        required: [policy]
+      then:
+        properties:
+          moneyRefund:
+            properties:
+              amount:
+                const: '0.00'
+    CancellationQuote:
+      type: object
+      required: [bookingId, cancellable, terms, notCancellableReason, validUntil]
+      properties:
+        bookingId:
+          type: string
+          format: uuid
+          maxLength: 36
+        cancellable:
+          type: boolean
+        terms:
+          description: Умови скасування; `null`, якщо скасування недоступне
+          oneOf:
+            - $ref: '#/components/schemas/CancellationTerms'
+            - type: 'null'
+        notCancellableReason:
+          description: Причина недоступності; `null`, якщо скасування доступне
+          type: [string, 'null']
+          enum: [BOOKING_ALREADY_STARTED, BOOKING_NOT_CANCELLABLE, null]
+        validUntil:
+          type: [string, 'null']
+          format: date-time
+          maxLength: 35
+          description: Момент, після якого умови можуть змінитися (межа 1 год до початку або кінець 5-хвилинного вікна)
+      if:
+        properties:
+          cancellable:
+            const: true
+      then:
+        properties:
+          terms:
+            type: object
+          notCancellableReason:
+            type: 'null'
+      else:
+        properties:
+          terms:
+            type: 'null'
+          notCancellableReason:
+            type: string
+            enum: [BOOKING_ALREADY_STARTED, BOOKING_NOT_CANCELLABLE]
+      examples:
+        - bookingId: 0193a5b2-7c1e-7d40-9b2a-3f6e8c1d2a20
+          cancellable: true
+          terms:
+            policy: early
+            moneyRefund: {amount: '144.00', currency: UAH}
+            pointsReturned: 50
+            benefitReturned: false
+            promoCodeReleased: false
+          notCancellableReason: null
+          validUntil: '2026-12-10T13:00:00Z'
+    Cancellation:
+      type: object
+      required: [bookingId, status, cancelledAt, terms, refundStatus, refundId]
+      properties:
+        bookingId:
+          type: string
+          format: uuid
+          maxLength: 36
+        status:
+          type: string
+          const: cancelled
+        cancelledAt:
+          type: string
+          format: date-time
+          maxLength: 35
+        terms:
+          $ref: '#/components/schemas/CancellationTerms'
+        refundStatus:
+          type: string
+          description: |
+            `not_required` — нічого повертати; `requested` — команду повернення передано Payment. Хід
+            повернення (`requested` → `succeeded` або `failed`) — у `Payment.refunds`
+          enum: [not_required, requested]
+        refundId:
+          type: [string, 'null']
+          format: uuid
+          maxLength: 36
+          description: |
+            Перший запит повернення в `Payment.refunds`; `null`, якщо `refundStatus` = `not_required`. Повторні
+            спроби після `failed` — нові елементи `Payment.refunds` з тією самою підставою. Якщо Payment не може
+            виконати запит (рядок платежу не знайдено або сума рядка вже повернена), елемента з цим ідентифікатором
+            у `Payment.refunds` немає, а оператор отримує інцидент
+      if:
+        properties:
+          refundStatus:
+            const: not_required
+        required: [refundStatus]
+      then:
+        properties:
+          refundId:
+            type: 'null'
+      else:
+        properties:
+          refundId:
+            type: string
+            format: uuid
+            maxLength: 36
+    CancelBookingRequest:
+      type: object
+      description: Політика з `getCancellationQuote`, яку підтвердив водій
+      required: [acceptedPolicy]
+      properties:
+        acceptedPolicy:
+          $ref: '#/components/schemas/CancellationPolicy'
+      unevaluatedProperties: false
+    DebtRepayment:
+      type: object
+      required: [paymentId, debts, total]
+      properties:
+        paymentId:
+          type: string
+          format: uuid
+          maxLength: 36
+        debts:
+          type: array
+          minItems: 1
+          maxItems: 99
+          description: Не більше 99 боргів в одному платежі
+          items:
+            $ref: '#/components/schemas/DebtItem'
+        total:
+          $ref: '#/components/schemas/Money'
+    DebtItem:
+      type: object
+      description: Борг водія, включений у платіж погашення
+      required: [id, amount, source, createdAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+          maxLength: 36
+        amount:
+          $ref: '#/components/schemas/Money'
+        source:
+          type: string
+          description: '`overstay` — донарахування за перевищення часу; `payment_reversal` — повернення платежу поза системою'
+          enum: [overstay, payment_reversal]
+        createdAt:
+          type: string
+          format: date-time
+          maxLength: 35
+    PaymentStatus:
+      type: string
+      description: |
+        Внутрішній стан платежу (SRS-FUN-PAY.04). `refunded` / `partially_refunded` визначаються лише сумою
+        повернень зі статусом `succeeded`; незавершені повернення стан платежу не змінюють
+      enum: [pending, paid, failed, refunded, partially_refunded]
+    PaymentLine:
+      type: object
+      required: [id, kind, referenceId, amount, refundedAmount]
+      properties:
+        id:
+          type: string
+          format: uuid
+          maxLength: 36
+        kind:
+          type: string
+          enum: [booking, booking_extension, debt]
+        referenceId:
+          type: string
+          format: uuid
+          maxLength: 36
+          description: Ідентифікатор бронювання, продовження або боргу
+        amount:
+          $ref: '#/components/schemas/Money'
+        refundedAmount:
+          $ref: '#/components/schemas/Money'
+          description: Сума успішних і незавершених повернень за рядком (невдалі не враховуються)
+    RefundStatus:
+      type: string
+      description: |
+        `requested` — запит надіслано в LiqPay; `succeeded` — кошти повернуто; `failed` — LiqPay відхилив
+        повернення, сума знову доступна для повернення, випадок отримує оператор. Повторна спроба — новий
+        елемент `Payment.refunds`, який створює команда оператора; стан наявного елемента не змінюється після
+        `succeeded` або `failed`. Повернення з невизначеним результатом лишається `requested`, доки оператор не
+        зафіксує фактичний результат
+      enum: [requested, succeeded, failed]
+    Refund:
+      type: object
+      required: [id, paymentLineId, amount, status, reason, requestedAt, completedAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+          maxLength: 36
+        paymentLineId:
+          type: string
+          format: uuid
+          maxLength: 36
+        amount:
+          $ref: '#/components/schemas/Money'
+        status:
+          $ref: '#/components/schemas/RefundStatus'
+        reason:
+          type: string
+          description: |
+            `cancelled_early`, `cancelled_late`, `immediate_cancel` — скасування водієм за відповідною політикою;
+            `late_payment` — оплата після TTL або після скасування; `incident` — рішення за інцидентом;
+            `provider_reversal` — статус `reversed` у callback LiqPay (повернення поза системою)
+          enum: [cancelled_early, cancelled_late, immediate_cancel, late_payment, incident, provider_reversal]
+        requestedAt:
+          type: string
+          format: date-time
+          maxLength: 35
+        completedAt:
+          type: [string, 'null']
+          format: date-time
+          maxLength: 35
+    LiqPayCheckout:
+      type: object
+      description: Параметри HTML-форми оплати LiqPay; формуються й підписуються Payment Service
+      required: [url, method, fields]
+      properties:
+        url:
+          type: string
+          format: uri
+          maxLength: 2048
+          examples: ['https://www.liqpay.ua/api/3/checkout']
+          description: Адреса форми LiqPay; `data` містить `expired_date` = `Payment.expiresAt` (UTC)
+        method:
+          type: string
+          const: POST
+        fields:
+          type: object
+          required: [data, signature]
+          properties:
+            data:
+              type: string
+              contentEncoding: base64
+              contentMediaType: application/json
+              maxLength: 8192
+              pattern: '^[A-Za-z0-9+/]+={0,2}$'
+            signature:
+              type: string
+              contentEncoding: base64
+              maxLength: 128
+              pattern: '^[A-Za-z0-9+/]+={0,2}$'
+    Payment:
+      type: object
+      required: [id, status, amount, lines, refunds, checkout, createdAt, expiresAt, paidAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+          maxLength: 36
+        status:
+          $ref: '#/components/schemas/PaymentStatus'
+        amount:
+          $ref: '#/components/schemas/Money'
+        lines:
+          type: array
+          minItems: 1
+          maxItems: 100
+          description: Рядок бронювання або продовження і не більше 99 рядків боргу
+          items:
+            $ref: '#/components/schemas/PaymentLine'
+        refunds:
+          type: array
+          maxItems: 100
+          description: Повернення коштів від найстарішого
+          items:
+            $ref: '#/components/schemas/Refund'
+        checkout:
+          description: |
+            Форма оплати; `null`, якщо платіж не в стані `pending`, досягнуто `expiresAt` або форму закрито командою
+            Booking (див. `getPayment`)
+          oneOf:
+            - $ref: '#/components/schemas/LiqPayCheckout'
+            - type: 'null'
+        createdAt:
+          type: string
+          format: date-time
+          maxLength: 35
+        expiresAt:
+          type: string
+          format: date-time
+          maxLength: 35
+          description: |
+            Межа оплати (передається в LiqPay як `expired_date`): для бронювання — межа з команди Booking
+            (`Booking.paymentDeadline`), для погашення боргу — час створення платежу + 10 хв. Через 60 с після неї
+            Payment звіряє стан у LiqPay
+            (`action=status`) і переходить у `failed` лише за відсутності успішної оплати. Оплата пізня, якщо час
+            оплати за даними LiqPay пізніший за `expiresAt`
+        paidAt:
+          type: [string, 'null']
+          format: date-time
+          maxLength: 35
+      examples:
+        - id: 0193a5b2-7c1e-7d40-9b2a-3f6e8c1d2a30
+          status: pending
+          amount: {amount: '144.00', currency: UAH}
+          lines:
+            - id: 0193a5b2-7c1e-7d40-9b2a-3f6e8c1d2a31
+              kind: booking
+              referenceId: 0193a5b2-7c1e-7d40-9b2a-3f6e8c1d2a20
+              amount: {amount: '144.00', currency: UAH}
+              refundedAmount: {amount: '0.00', currency: UAH}
+          refunds: []
+          checkout:
+            url: https://www.liqpay.ua/api/3/checkout
+            method: POST
+            fields:
+              data: eyJ2ZXJzaW9uIjozLCJhY3Rpb24iOiJwYXkifQ==
+              signature: QvJD5u9Fg55PavOdlYTyWr3VjJ8=
+          createdAt: '2026-12-10T12:00:02Z'
+          expiresAt: '2026-12-10T12:10:00Z'
+          paidAt: null
+    LiqPayCallbackForm:
+      type: object
+      required: [data, signature]
+      properties:
+        data:
+          type: string
+          contentEncoding: base64
+          contentMediaType: application/json
+          contentSchema:
+            $ref: '#/components/schemas/LiqPayCallbackPayload'
+          maxLength: 16384
+          pattern: '^[A-Za-z0-9+/]+={0,2}$'
+        signature:
+          type: string
+          contentEncoding: base64
+          maxLength: 128
+          pattern: '^[A-Za-z0-9+/]+={0,2}$'
+    LiqPayCallbackPayload:
+      type: object
+      description: Розкодований вміст `data` (поля, які використовує Payment Service; інші поля LiqPay ігноруються)
+      required: [public_key, order_id, status, amount, currency]
+      properties:
+        public_key:
+          type: string
+          maxLength: 64
+          pattern: '^[A-Za-z0-9_]+$'
+        order_id:
+          type: string
+          maxLength: 255
+          pattern: '^[A-Za-z0-9_-]+$'
+        payment_id:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 9007199254740991
+        status:
+          type: string
+          maxLength: 32
+          pattern: '^[a-z0-9_]+$'
+          examples: [success, failure, error, reversed, processing, wait_accept]
+        action:
+          type: string
+          maxLength: 32
+          pattern: '^[a-z_]+$'
+        amount:
+          type: number
+          minimum: 0
+          description: Десеріалізується в `decimal` і порівнюється з `Money.amount` після округлення до 0,01
+        currency:
+          type: string
+          maxLength: 3
+          pattern: '^[A-Z]{3}$'
+        err_code:
+          type: string
+          maxLength: 64
+          pattern: '^[A-Za-z0-9_]+$'
+        end_date:
+          type: [integer, string]
+          format: int64
+          minimum: 0
+          maximum: 9007199254740991
+          maxLength: 32
+          pattern: '^[0-9: .TZ+-]+$'
+          description: |
+            Час завершення або зміни платежу; для `success` — час оплати (класифікація пізньої оплати). Ціле число —
+            мітка часу Unix у мілісекундах (UTC), рядок — дата й час. Фактичний формат фіксується перевіркою в
+            sandbox; значення, яке не вдалося розпізнати, не зупиняє обробку: платіж звіряється запитом стану
+        refund_amount:
+          type: number
+          minimum: 0
+          description: Сума повернення для `reversed`; десеріалізується в `decimal`, як `amount`
+        refund_date_last:
+          type: [integer, string]
+          format: int64
+          minimum: 0
+          maximum: 9007199254740991
+          maxLength: 32
+          pattern: '^[0-9: .TZ+-]+$'
+          description: |
+            Час останнього повернення за платежем; формат як у `end_date`. У ключі дедуплікації значення
+            приводиться до RFC 3339 UTC

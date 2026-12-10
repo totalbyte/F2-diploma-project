@@ -4621,7 +4621,7 @@ CREATE INDEX ON payment.payment_incidents (payment_id);
 
 Підрозділ описує логіку критичних вузлів ParkOver, де відбувається найскладніша координаційна й грошова логіка системи: сагу бронювання й оплати (Booking ↔ Loyalty ↔ Payment, механізм компенсації транзакцій), обробку сповіщень LiqPay з поверненнями, оскарженнями й звіркою платежу, скасування бронювання з поверненням коштів і сагу погашення боргу окремим платежем. Алгоритми спираються на схему даних (2.4) і API-контракт (2.5).
 
-Текст алгоритмів записано за правилами нормоконтролю: присвоювання — лише `:=`, логічні зв'язки — `AND`, `OR`, `NOT`, елементи колекцій — індексами (`Lines[i]`, `Debts[j]`). Редакція v0.4 пройшла три ітерації рев'ю ШІ-нормоконтролера; блок-схеми звірено з текстом окремою перевіркою (протокол — AI Insights). Редакцію v0.4.3 доповнено за результатами інтеграційного аудиту специфікацій (ЛР6 — Завдання 4, підрозділ 2.7): обробники команд Payment (1.10, 1.11), погашення й розблокування боргів (1.12, 1.13), звірка платежу (2.8), команди оператора для повернень (3.4, 3.5) і алгоритм 4. Блок-схеми відповідають редакції v0.4; схеми кроків, змінених або доданих у v0.4.1–v0.4.3, перебудовуються окремо.
+Текст алгоритмів записано за правилами нормоконтролю: присвоювання — лише `:=`, логічні зв'язки — `AND`, `OR`, `NOT`, елементи колекцій — індексами (`Lines[i]`, `Debts[j]`). Редакція v0.4 пройшла три ітерації рев'ю ШІ-нормоконтролера; блок-схеми звірено з текстом окремою перевіркою (протокол — AI Insights). Редакцію v0.4.3 доповнено за результатами інтеграційного аудиту специфікацій (ЛР6 — Завдання 4, підрозділ 2.7): обробники команд Payment (1.10, 1.11), погашення й розблокування боргів (1.12, 1.13), звірка платежу (2.8), команди оператора для повернень (3.4, 3.5) і алгоритм 4. Блок-схеми відповідають редакції v0.4.3. Для кроків, доданих у v0.4.2–v0.4.3 (1.10–1.13, 2.8, 3.4, 3.5, алгоритм 4), окремих схем немає: їх описано псевдокодом.
 
 Блок-схеми побудовано за ISO 5807:1985 (ГОСТ 19.701-90) у Mermaid. Умовні позначення: термінатор — овал; процес — прямокутник; рішення — ромб із виходами «Так» / «Ні»; дані (вхідне повідомлення, HTTP-відповідь, `EMIT`, `SCHEDULE`, виклик LiqPay) — паралелограм; визначений процес (підалгоритм) — прямокутник із подвійними бічними лініями; з'єднувач — коло. Цикл зображено ромбом-умовою, лінія повернення розірвана парою з'єднувачів з однаковою міткою («1», «2»). З'єднувач «К» — перехід до термінатора «Кінець» («Повернення» для підалгоритму). Коментар — пунктирний прямокутник, з'єднаний пунктирною лінією. Номер схеми збігається з номером алгоритму.
 
@@ -4710,10 +4710,11 @@ flowchart TD
     classDef note fill:#ffffff,stroke:#888888,stroke-dasharray:4 3,color:#333333
     S(["Початок"]) --> B2[/"R; driverId; k"/]
     B2 --> B3["t0 := now"]
-    B3 --> B4[["(st; body) := Idempotency(driverId; k; R)"]]
+    B3 --> B4[["(st; body) := Idempotency(driverId; k; R; t0)"]]
     B4 --> B5{"st ≠ null?"}
     B5 -- Так --> B6[/"Відповідь (st; body)"/] --> K1((К))
     B5 -- Ні --> B7[["err := Validate(R; driverId; t0)"]]
+    B7 -.- C0["VEHICLE_NOT_FOUND: Vh := vehicle_replica(R.vehicleId);<br/>Vh = null OR Vh.driver_id ≠ driverId OR NOT Vh.is_active"]:::note
     B7 --> B8{"err ≠ null?"}
     B8 -- Так --> B9[/"Відповідь err"/] --> K2((К))
     B8 -- Ні --> B10["Debts := ⟨D ∈ debts : D.driver_id = driverId AND D.status ∈ {'open'; 'in_payment'}⟩;<br/>n := |Debts|"]
@@ -4722,52 +4723,72 @@ flowchart TD
     B11 -- Ні --> B13["debtSum := Σ_{j=1}^{n} Debts[j].amount"]
     B13 --> B14{"n > 0<br/>AND NOT R.settleDebts?"}
     B14 -- Так --> B15[/"(402 OUTSTANDING_DEBT;<br/>debtTotal := debtSum)"/] --> K4((К))
-    B14 -- Ні --> B16["d := R.durationMinutes"]
+    B14 -- Ні --> B14a{"n > N_DEBT?"}
+    B14a -- Так --> B14b[/"422 DEBT_LIMIT_EXCEEDED"/] --> K4a((К))
+    B14a -- Ні --> B16["d := R.durationMinutes"]
     B16 --> B17{"R.kind = 'immediate'?"}
     B17 -- Так --> B18["Pb := [t0; t0 + d);<br/>P := [t0; t0 + d + T_IMM);<br/>deadline := t0 + T_IMM"]
     B17 -- Ні --> B19["Pb := [R.startsAt; R.startsAt + d);<br/>P := Pb;<br/>deadline := t0 + T_ADV"]
-    B18 --> B20["base := Round2(Tariff(R.spotId; Pb));<br/>bv := BenefitValue(driverId; base);<br/>pv := PromoValue(R.promoCode; base);<br/>disc := MIN(base; MAX(bv; pv))"]
+    B18 --> B20["lot := spot_replica(R.spotId).lot_id;<br/>tv := TariffVersion(lot; t0);<br/>base := Round2(Tariff(tv; Pb))"]
     B19 --> B20
-    B20 --> B21{"MAX(bv; pv) = 0?"}
+    B20 --> Q1[/"q := LoyaltyQuote(driverId; R.promoCode)"/]
+    Q1 --> Q2{"q.err = 'unavailable'?"}
+    Q2 -- Так --> Q3[/"503 UPSTREAM_UNAVAILABLE"/] --> K8((К))
+    Q2 -- Ні --> Q4{"q.err = 'timeout'?"}
+    Q4 -- Так --> Q5[/"504 UPSTREAM_TIMEOUT"/] --> K9((К))
+    Q4 -- Ні --> Q6{"R.promoCode ≠ null<br/>AND NOT q.promoOk?"}
+    Q6 -- Так --> Q7[/"422 PROMO_CODE_INVALID"/] --> K10((К))
+    Q6 -- Ні --> Q8["bv := Round2(MIN(base; Tariff(tv; [lower(Pb); lower(Pb) + q.bg.freeMinutes))))<br/>або 0 за q.bg = null;<br/>pv := Round2(base × q.pr.discountPercent / 100) або 0 за q.pr = null;<br/>disc := MIN(base; MAX(bv; pv)); gid := null; pid := null"]
+    Q8 --> B21{"MAX(bv; pv) = 0?"}
     B21 -- Так --> B22["src := null"]
     B21 -- Ні --> B23{"bv ≥ pv?"}
-    B23 -- Так --> B24["src := BenefitKind(driverId)"]
-    B23 -- Ні --> B25["src := 'promo_code'"]
+    B23 -- Так --> B24["src := BKind(q.bg.kind);<br/>gid := q.bg.grantId"]
+    B23 -- Ні --> B25["src := 'promo_code';<br/>pid := q.pr.promoCodeId"]
     B22 --> B26
     B24 --> B26
-    B25 --> B26["pts := R.pointsToUse;<br/>pmax := Floor(K_PTS × (base − disc) / V)"]
-    B26 --> B27{"pts > pmax?"}
+    B25 --> B26["pts := R.pointsToUse"]
+    B26 --> B26a{"pts > 0<br/>AND pts > q.avail?"}
+    B26a -- Так --> B26b[/"422 INSUFFICIENT_POINTS"/] --> K11((К))
+    B26a -- Ні --> B26c["pmax := Floor(K_PTS × (base − disc) / V)"]
+    B26c --> B27{"pts > pmax?"}
     B27 -- Так --> B28[/"422 POINTS_LIMIT_EXCEEDED"/] --> K5((К))
     B27 -- Ні --> B29["ptsDisc := pts × V;<br/>total := base − disc − ptsDisc;<br/>due := total + debtSum"]
     B29 --> B30{"due > 0?"}
     B30 -- Так --> B31["payId := UUIDv7()"]
     B30 -- Ні --> B32["payId := null"]
-    B31 --> B33
-    B32 --> B33["BEGIN;<br/>INSERT B (…; discount_source := src; status := 'pending_payment'; expires_at := deadline);<br/>INSERT S (booking_id := B.id; payment_id := payId; step := 'awaiting_benefits'; timeout_at := t0 + T_BEN)"]
-    B33 -.- C1["Повний перелік полів B і S —<br/>алгоритм 1.1, кр.13.1–13.2"]:::note
+    B31 --> T1
+    B32 --> T1["BEGIN; LockDriver(driverId)"]
+    T1 --> T2{"|⟨B' ∈ bookings : B'.driver_id = driverId<br/>AND B'.status ∈ {'pending_payment'; 'confirmed'}⟩|<br/>≥ N_ACT?"}
+    T2 -- Так --> T3["ROLLBACK"] --> T4[/"409 ACTIVE_BOOKING_LIMIT"/] --> K12((К))
+    T2 -- Ні --> T5["Debts' := ⟨D ∈ debts : D.driver_id = driverId<br/>AND D.status ∈ {'open'; 'in_payment'}⟩"]
+    T5 --> T6{"ідентифікатори Debts' ≠<br/>ідентифікатори Debts?"}
+    T6 -- Так --> T7["ROLLBACK"] --> T8[/"409 CONCURRENT_MODIFICATION"/] --> K13((К))
+    T6 -- Ні --> B33["INSERT B (…; vehicle_id := R.vehicleId; lot_id := lot; tariff_version_id := tv;<br/>discount_source := src; status := 'pending_payment'; expires_at := deadline);<br/>INSERT S (booking_id := B.id; payment_id := payId; step := 'awaiting_benefits'; timeout_at := t0 + T_BEN)"]
+    T6 -.- C2["Під блокуванням водія повторюються перевірки кр.3 і кр.4:<br/>паралельний запит не обійде ліміт і не пропустить новий борг"]:::note
+    B33 -.- C1["Повний перелік полів B і S —<br/>алгоритм 1.1, кр.13.2–13.3"]:::note
     B33 --> B34["j := 1"]
     B34 --> B35{"j ≤ n?"}
     B35 -- Так --> B36["ok := UPDATE Debts[j] SET (status := 'in_payment'; locked_payment_id := payId;<br/>locked_until := deadline + T_RECON + T_GRACE) WHERE status = 'open'"]
     B36 --> B37{"ok?"}
-    B37 -- Ні --> B38["ROLLBACK"] --> B39[/"409 DEBTS_ALREADY_IN_PAYMENT"/] --> K6((К))
+    B37 -- Ні --> B38["lp := debt(Debts[j].id).locked_payment_id;<br/>ROLLBACK"] --> B39[/"(409 DEBTS_ALREADY_IN_PAYMENT;<br/>paymentId := lp)"/] --> K6((К))
     B37 -- Так --> B40["INSERT debt_events (debt_id := Debts[j].id; event := 'locked'; payment_id := payId);<br/>j := j + 1"]
     B40 --> A1o((1))
     A1i((1)) --> B35
-    B35 -- Ні --> B41[/"EMIT ReserveBenefits(B.id; driverId; disc; pts; R.promoCode)"/]
+    B35 -- Ні --> B41[/"EMIT ReserveBenefits(B.id; driverId; base; disc; src; gid; pid; pts)"/]
     B41 --> B42["res := SaveChanges()"]
     B42 --> B43{"res =<br/>EXCLUDE_VIOLATION?"}
     B43 -- Так --> B44["ROLLBACK"] --> B45[/"409 SPOT_UNAVAILABLE"/] --> K7((К))
-    B43 -- Ні --> B46["COMMIT"]
-    B46 --> B47{"payId = null?"}
+    B43 -- Ні --> B47{"payId = null?"}
     B47 -- Так --> B48["ps := 'not_required'"]
     B47 -- Ні --> B49["ps := 'creating'"]
     B48 --> B50
-    B49 --> B50[/"(201; B; paymentId := payId; paymentState := ps)"/]
-    B50 --> E(["Кінець"])
+    B49 --> B50["body := (B; paymentId := payId; paymentState := ps);<br/>SaveResponse(k; 201; body); COMMIT"]
+    B50 --> B51[/"(201; body; Location := '/bookings/' ‖ B.id)"/]
+    B51 --> E(["Кінець"])
     KE((К)) --> E
 ```
 
-**Як читати.** Водій надсилає запит на бронювання. Спершу система перевіряє, чи не повтор це того самого запиту (подвійне натискання), і чи коректні дані. Далі — борги: якщо борг уже в іншій оплаті, відповідь 409; якщо борги є, а водій не погодився погасити їх разом із бронюванням, відповідь 402. Потім рахуються період і ціна: тариф мінус більша зі знижок (пільга або промокод), бали покривають не більше половини. В одній транзакції записуються бронювання й сага, у циклі блокується кожен борг (з'єднувач «1» повертає до наступного боргу), Loyalty отримує запит на резерв пільг. Якщо за мить до цього місце зайняв інший водій, усе відкочується (409); інакше відповідь 201.
+**Як читати.** Водій надсилає запит на бронювання. Спершу система перевіряє, чи не повтор це того самого запиту (подвійне натискання), і чи коректні дані. Далі — борги: якщо борг уже в іншій оплаті, відповідь 409; якщо борги є, а водій не погодився погасити їх разом із бронюванням, відповідь 402. Потім рахуються період і ціна: умови пільги й промокоду система отримує синхронним запитом до Loyalty (недоступність → 503 або 504), знижка — більша з пільги й промокоду, бали покривають не більше половини. В одній транзакції під блокуванням водія повторно перевіряються ліміт активних бронювань і склад боргів, записуються бронювання й сага, у циклі блокується кожен борг (з'єднувач «1» повертає до наступного боргу), Loyalty отримує запит на резерв пільг. Якщо за мить до цього місце зайняв інший водій, усе відкочується (409); інакше відповідь 201.
 
 #### 1.2. `ON M ∈ {BenefitsReserved(bId; discR; srcR; ptsR); BenefitsRejected(bId)}`
 
@@ -4791,13 +4812,13 @@ config:
 ---
 flowchart TD
     classDef note fill:#ffffff,stroke:#888888,stroke-dasharray:4 3,color:#333333
-    S(["Початок"]) --> I[/"M ∈ {BenefitsReserved(bId; discR; ptsR); BenefitsRejected(bId)}"/]
+    S(["Початок"]) --> I[/"M ∈ {BenefitsReserved(bId; discR; srcR; ptsR); BenefitsRejected(bId)}"/]
     I --> P1["t0 := now; S := saga(bId); B := booking(bId)"]
     P1 --> D1{"S.step ≠ 'awaiting_benefits'?"}
     D1 -- Так --> D2{"M.type = 'BenefitsReserved'<br/>AND S.step = 'done'<br/>AND NOT S.benefits_reserved<br/>AND B.status ≠ 'confirmed'?"}
     D2 -- Так --> O1[/"EMIT ReleaseBenefits(bId)"/] --> K1((К))
     D2 -- Ні --> K2((К))
-    D1 -- Ні --> D3{"M.type = 'BenefitsRejected'<br/>OR discR ≠ B.discount_amount<br/>OR ptsR ≠ B.points_used?"}
+    D1 -- Ні --> D3{"M.type = 'BenefitsRejected'<br/>OR discR ≠ B.discount_amount<br/>OR srcR ≠ B.discount_source<br/>OR ptsR ≠ B.points_used?"}
     D3 -- Так --> C1[["Compensate(B; S; t0)"]] --> K3((К))
     D3 -- Ні --> P2["S.benefits_reserved := true"]
     P2 --> D4{"S.payment_id = null?"}
@@ -4815,7 +4836,7 @@ flowchart TD
     D7 -- Ні --> P7["Lb := ∅"]
     P6 --> P8
     P7 --> P8["Lines := Lb ⧺ ⟨('debt'; D.id; D.amount) : D ∈ debts AND D.status = 'in_payment'<br/>AND D.locked_payment_id = S.payment_id⟩"]
-    P8 --> O2[/"EMIT CreatePayment(S.payment_id; B.id; Lines; notAfter := B.expires_at)"/]
+    P8 --> O2[/"EMIT CreatePayment(S.payment_id; B.driver_id; B.id; Lines;<br/>expiresAt := B.expires_at; notAfter := B.expires_at)"/]
     O2 --> E(["Кінець"])
     D2 -.- N1["Дубль BenefitsReserved після компенсації:<br/>звільнити резерв, що з'явився запізно"]:::note
     KE((К)) --> E
@@ -4845,23 +4866,19 @@ config:
 ---
 flowchart TD
     classDef note fill:#ffffff,stroke:#888888,stroke-dasharray:4 3,color:#333333
-    S(["Початок"]) --> I[/"PaymentCreated(payId)"/]
+    S(["Початок"]) --> I[/"PaymentCreated(payId; exp)"/]
     I --> P1["S := saga(payment_id = payId)"]
-    P1 --> D1{"S = null?"}
-    D1 -- Так --> D2{"∃ e ∈ debt_events:<br/>e.event = 'locked'<br/>AND e.payment_id = payId?"}
-    D2 -- Так --> K1((К))
-    D2 -- Ні --> O1[/"EMIT CancelPayment(payId)"/] --> K2((К))
-    D2 -.- N1["Так — платіж саги погашення боргу"]:::note
-    D1 -- Ні --> D3{"S.last_payment_event ≠ null?"}
+    P1 --> D3{"S.last_payment_event ≠ null?"}
     D3 -- Так --> K3((К))
     D3 -- Ні --> D4{"S.step = 'done'?"}
     D4 -- Так --> O2[/"EMIT CancelPayment(payId)"/] --> K4((К))
     D4 -- Ні --> P2["S.last_payment_event := 'created'"]
     P2 --> E(["Кінець"])
+    P2 -.- N1["exp = B.expires_at: межу оплати передав Booking"]:::note
     KE((К)) --> E
 ```
 
-**Як читати.** Payment повідомив, що платіж створено. Якщо саги з таким платежем немає, перевіряється, чи це платіж окремого погашення боргу (тоді все гаразд); якщо ні — платіж скасовується. Якщо сага вже завершилася, платіж теж скасовується. Інакше сага позначає, що форма оплати готова.
+**Як читати.** Payment повідомив, що платіж створено; сагу бронювання за платежем знаходить диспетчер 4.0. Повторне повідомлення ігнорується. Якщо сага вже завершилася, платіж скасовується. Інакше сага позначає, що форма оплати готова.
 
 #### 1.4. `ON PaymentSucceeded(payId; paidAt; Lines)`
 
@@ -4892,11 +4909,7 @@ flowchart TD
     classDef note fill:#ffffff,stroke:#888888,stroke-dasharray:4 3,color:#333333
     S(["Початок"]) --> I[/"PaymentSucceeded(payId; paidAt; Lines)"/]
     I --> P1["t0 := now; S := saga(payment_id = payId)"]
-    P1 --> D1{"S = null?"}
-    D1 -- Так --> D2{"∃ e ∈ debt_events:<br/>e.event = 'locked'<br/>AND e.payment_id = payId?"}
-    D2 -- Так --> K1((К))
-    D2 -- Ні --> O1[/"EMIT NotifyOperator(payId)"/] --> K2((К))
-    D1 -- Ні --> D3{"S.last_payment_event = 'succeeded'?"}
+    P1 --> D3{"S.last_payment_event = 'succeeded'?"}
     D3 -- Так --> K3((К))
     D3 -- Ні --> P2["B := booking(S.booking_id);<br/>S.last_payment_event := 'succeeded'"]
     P2 --> D4{"B.status = 'cancelled'?"}
@@ -4909,23 +4922,12 @@ flowchart TD
     P4 --> C2[["ok := Confirm(B; S; c; t0)"]]
     C2 --> D6{"ok?"}
     D6 -- Ні --> C3[["RefundAll(payId; Lines; 'late_payment')"]] --> O2[/"EMIT NotifyOperator(B.id)"/] --> K5((К))
-    D6 -- Так --> P5["i := 1"]
-    P5 --> D7{"i ≤ |Lines|?"}
-    A1i((1)) --> D7
-    D7 -- Ні --> E(["Кінець"])
-    D7 -- Так --> D8{"Lines[i].kind = 'debt'?"}
-    D8 -- Ні --> P9
-    D8 -- Так --> P6["D := debt(Lines[i].reference_id)"]
-    P6 --> D9{"(D.status = 'in_payment'<br/>AND D.locked_payment_id = payId)<br/>OR D.status = 'open'?"}
-    D9 -- Так --> P7["D.status := 'paid'; D.paid_by_payment_id := payId; D.settled_at := t0;<br/>D.locked_payment_id := null; D.locked_until := null;<br/>INSERT debt_events (D.id; 'paid'; payment_id := payId)"]
-    D9 -- Ні --> O3[/"EMIT RefundRequested(Key(payId; Lines[i].id; 'late_payment'); payId;<br/>'debt'; D.id; Lines[i].amount; 'late_payment')"/]
-    P7 --> P9
-    O3 --> P9["i := i + 1"]
-    P9 --> A1o((1))
+    D6 -- Так --> C4[["SettleDebts(payId; Lines; t0)"]]
+    C4 --> E(["Кінець"])
     KE((К)) --> E
 ```
 
-**Як читати.** Платіж оплачено. Повторне повідомлення ігнорується. Якщо водій устиг скасувати бронювання, усі гроші повертаються. Для «паркування зараз» момент підтвердження — момент оплати, але не пізніше ніж через 5 хв після створення. Якщо підтвердити не вдалося (місце вже зайняте), гроші повертаються й оператор отримує сповіщення. Інакше в циклі за рядками платежу кожен борг позначається сплаченим; борг, який тим часом потрапив в інший платіж, повертається водієві.
+**Як читати.** Платіж оплачено. Повторне повідомлення ігнорується. Якщо водій устиг скасувати бронювання, усі гроші повертаються. Для «паркування зараз» момент підтвердження — момент оплати, але не пізніше ніж через 5 хв після створення. Якщо підтвердити не вдалося (місце вже зайняте), гроші повертаються й оператор отримує сповіщення. Інакше підалгоритм `SettleDebts` (1.12) позначає борги платежу сплаченими; борг, який тим часом потрапив в інший платіж, повертається водієві.
 
 #### 1.5. `ON PaymentFailed(payId; reason)`
 
@@ -4951,9 +4953,7 @@ flowchart TD
     classDef note fill:#ffffff,stroke:#888888,stroke-dasharray:4 3,color:#333333
     S(["Початок"]) --> I[/"PaymentFailed(payId; reason)"/]
     I --> P1["t0 := now; S := saga(payment_id = payId)"]
-    P1 --> D1{"S = null?"}
-    D1 -- Так --> K1((К))
-    D1 -- Ні --> D2{"S.last_payment_event ∈<br/>{'failed'; 'succeeded'}?"}
+    P1 --> D2{"S.last_payment_event ∈<br/>{'failed'; 'succeeded'}?"}
     D2 -- Так --> K2((К))
     D2 -- Ні --> P2["S.last_payment_event := 'failed';<br/>B := booking(S.booking_id)"]
     P2 --> D3{"B.status = 'pending_payment'?"}
@@ -5069,17 +5069,16 @@ flowchart TD
     D1 -- Ні --> D2
     O2 --> D2{"B.status = 'pending_payment'?"}
     D2 -- Так --> P2["B.status := 'expired'; B.cancel_reason := 'ttl'"]
-    D2 -- Ні --> P3
-    P2 --> P3["Locked := ⟨D ∈ debts : D.status = 'in_payment'<br/>AND D.locked_payment_id = S.payment_id⟩;<br/>q := |Locked|; j := 1"]
-    P3 --> D3{"j ≤ q?"}
-    A1i((1)) --> D3
-    D3 -- Так --> P4["Locked[j].status := 'open'; Locked[j].locked_payment_id := null;<br/>Locked[j].locked_until := null;<br/>INSERT debt_events (Locked[j].id; 'unlocked'; payment_id := S.payment_id);<br/>j := j + 1"]
-    P4 --> A1o((1))
-    D3 -- Ні --> P5["S.step := 'done'; S.timeout_at := null"]
+    D2 -- Ні --> D3
+    P2 --> D3{"S.payment_id ≠ null?"}
+    D2 -.- N2["Бронювання, яке 3.1 уже перевело в 'cancelled',<br/>лишається 'cancelled'"]:::note
+    D3 -- Так --> C1[["UnlockDebts(S.payment_id)"]]
+    D3 -- Ні --> P5
+    C1 --> P5["S.step := 'done'; S.timeout_at := null"]
     P5 --> E(["Повернення"])
 ```
 
-**Як читати.** Відкат саги: звільнити резерв пільг, скасувати платіж (якщо він ще не невдалий), перевести бронювання в `expired`, у циклі розблокувати кожен борг.
+**Як читати.** Відкат саги: звільнити резерв пільг, скасувати платіж (якщо він ще не невдалий), перевести бронювання в `expired` (скасоване водієм лишається `cancelled`), розблокувати борги платежу підалгоритмом `UnlockDebts` (1.13).
 
 #### 1.9. `Confirm(B; S; c; t0)` → `ok`
 
@@ -5107,22 +5106,22 @@ flowchart TD
     D1 -- Ні --> P2["Pn := B.period"]
     P1 --> P3
     P2 --> P3["SAVEPOINT sp;<br/>res := UPDATE B SET (status := 'confirmed'; period := Pn; confirmed_at := c;<br/>cancel_reason := null) WHERE status ∈ {'pending_payment'; 'expired'}"]
-    P3 --> D2{"res = EXCLUDE_VIOLATION?"}
-    D2 -- Так --> P4["ROLLBACK TO SAVEPOINT sp; ok := false"]
-    D2 -- Ні --> P5["ok := (res = 1)"]
-    P4 --> D3
-    P5 --> D3{"ok?"}
-    D3 -- Ні --> K1((К))
-    D3 -- Так --> P6["S.step := 'committing_points'; S.attempts := 0;<br/>S.timeout_at := t0 + T_PTS"]
-    P6 --> O1[/"EMIT CommitPoints(B.id; reapply := NOT S.benefits_reserved)"/]
-    O1 --> D4{"B.kind = 'immediate'?"}
-    D4 -- Так --> O2[/"EMIT StartParkingSession(B.id)"/]
-    D4 -- Ні --> E
-    O2 --> E(["Повернення ok"])
-    KE((К)) --> E
+    P3 -.- N1["Кр.2–3 — SQL-команди поза трекером змін EF Core;<br/>після успіху сутність B перечитується"]:::note
+    P3 --> D2{"res ≠ 1?"}
+    D2 -.- N2["res = EXCLUDE_VIOLATION — місце зайняте;<br/>res = 0 — бронювання вже в іншому стані"]:::note
+    D2 -- Так --> P4["ROLLBACK TO SAVEPOINT sp"] --> R1(["Повернення false"])
+    D2 -- Ні --> D3{"B.kind = 'immediate'?"}
+    D3 -- Так --> P5["res := INSERT parking_sessions (driver_id := B.driver_id; vehicle_id := B.vehicle_id;<br/>lot_id := B.lot_id; lot_payment_type := 'paid'; spot_id := B.spot_id; booking_id := B.id;<br/>started_at := c; declared_until := upper(Pn); status := 'active')"]
+    P5 --> D4{"res = UNIQUE_VIOLATION?"}
+    D4 -.- N3["Автомобіль уже має активну сесію"]:::note
+    D4 -- Так --> P6["ROLLBACK TO SAVEPOINT sp"] --> R2(["Повернення false"])
+    D4 -- Ні --> P7
+    D3 -- Ні --> P7["S.step := 'committing_points'; S.attempts := 0;<br/>S.timeout_at := t0 + T_PTS"]
+    P7 --> O1[/"EMIT CommitPoints(B.id; reapply := NOT S.benefits_reserved)"/]
+    O1 --> E(["Повернення true"])
 ```
 
-**Як читати.** Підтвердження бронювання. Для «паркування зараз» період зсувається на момент оплати. Якщо місце тим часом зайняте, зміна відкочується до точки збереження й повертається `false`. Інакше бронювання стає `confirmed`, сага переходить до списання балів, для «паркування зараз» відкривається паркувальна сесія.
+**Як читати.** Підтвердження бронювання. Для «паркування зараз» період зсувається на момент оплати. Якщо місце тим часом зайняте, зміна відкочується до точки збереження й повертається `false`. Для «паркування зараз» у тій самій транзакції відкривається паркувальна сесія; якщо автомобіль уже має активну сесію, зміни теж відкочуються. Інакше бронювання стає `confirmed`, а сага переходить до списання балів.
 
 #### 1.10. `ON CreatePayment(payId; payer; bId; Lines; exp; notAfter)` (Payment)
 
@@ -5245,15 +5244,19 @@ flowchart TD
     D1 -- Ні --> D2{"D.public_key ≠ PK<br/>OR D.currency ≠ P.currency<br/>OR Round2(D.amount) ≠ P.amount?"}
     D2 -- Так --> P3["Incident(cb; 'mismatch'); COMMIT; r := 'ok'"] --> K2((К))
     D2 -- Ні --> D3{"D.status = 'reversed'?"}
-    D3 -- Так --> P4["key := (D.order_id; D.status;<br/>D.refund_amount; D.refund_date_last)"]
-    D3 -- Ні --> P5["key := (D.order_id; D.status)"]
+    D3 -- Так --> P4["key := 'cb|' ‖ D.order_id ‖ '|reversed|' ‖ Fmt2(D.refund_amount)<br/>‖ '|' ‖ NormTime(D.refund_date_last)"]
+    D3 -- Ні --> P5["key := 'cb|' ‖ D.order_id ‖ '|' ‖ D.status"]
     P4 --> P6
     P5 --> P6["ins := INSERT processed_callbacks (dedup_key := key;<br/>callback_id := cb.id) ON CONFLICT DO NOTHING"]
     P6 --> D4{"ins = 0?"}
     D4 -- Так --> P7["COMMIT; r := 'ok'"] --> K3((К))
     D4 -- Ні --> P8["P.liqpay_status := D.status; cb.payment_id := P.id"]
     P8 --> D5{"D.status ∈ S_OK?"}
-    D5 -- Так --> C1[["HandleSuccess(P; D; t0)"]]
+    D5 -- Так --> P11["paidAt := ParseTime(D.end_date)"]
+    P11 --> D8{"paidAt = null?"}
+    D8 -- Так --> P12["P.next_reconcile_at := t0; Incident(P; 'end_date')"]
+    D8 -- Ні --> C1[["HandleSuccess(P; paidAt; D.payment_id; t0)"]]
+    P12 --> P10
     D5 -- Ні --> D6{"D.status = 'reversed'?"}
     D6 -- Так --> C2[["HandleReversal(P; D; key; t0)"]]
     D6 -- Ні --> D7{"D.status ∈ {'failure'; 'error'}<br/>AND P.status = 'pending'?"}
@@ -5267,7 +5270,7 @@ flowchart TD
     KE((К)) --> E
 ```
 
-**Як читати.** Одна транзакція з блокуванням рядка платежу. Невідомий платіж або розбіжність ключа, валюти чи суми → інцидент. Далі — захист від дублів: ключ сповіщення записується в таблицю з унікальним ключем; якщо такий ключ уже є, сповіщення вже оброблено. Потім розгалуження за статусом: успішна оплата → 2.2, повернення (`reversed`) → 2.3, `failure` / `error` → позачергова звірка з LiqPay. Решта статусів проміжні й нічого не змінюють.
+**Як читати.** Одна транзакція з блокуванням рядка платежу. Невідомий платіж або розбіжність ключа, валюти чи суми → інцидент. Далі — захист від дублів: ключ сповіщення записується в таблицю з унікальним ключем; якщо такий ключ уже є, сповіщення вже оброблено. Потім розгалуження за статусом: успішна оплата → 2.2 (якщо час оплати `end_date` не розібрано — позачергова звірка й інцидент), повернення (`reversed`) → 2.3, `failure` / `error` → позачергова звірка з LiqPay. Решта статусів проміжні й нічого не змінюють.
 
 #### 2.2. `HandleSuccess(P; paidAt; lpId; t0)`
 
@@ -5279,7 +5282,7 @@ flowchart TD
 
 ```mermaid
 ---
-title: "Схема 2.2. Підалгоритм HandleSuccess(P; D; t0)"
+title: "Схема 2.2. Підалгоритм HandleSuccess(P; paidAt; lpId; t0)"
 config:
   theme: neutral
   flowchart:
@@ -5288,14 +5291,12 @@ config:
 ---
 flowchart TD
     classDef note fill:#ffffff,stroke:#888888,stroke-dasharray:4 3,color:#333333
-    S(["Вхід HandleSuccess(P; D; t0)"]) --> D1{"P.status ∉ {'pending'; 'failed'}?"}
+    S(["Вхід HandleSuccess(P; paidAt; lpId; t0)"]) --> D1{"P.status ∉ {'pending'; 'failed'}?"}
     D1 -- Так --> K1((К))
-    D1 -.- N1["Так — оплату вже враховано звіркою"]:::note
-    D1 -- Ні --> P1["paidAt := ParseTime(D.end_date)"]
-    P1 --> D2{"paidAt = null?"}
-    D2 -- Так --> P2["P.next_reconcile_at := t0; Incident(P; 'end_date')"] --> K2((К))
-    D2 -- Ні --> P3["P.status := 'paid'; P.paid_at := paidAt;<br/>P.liqpay_payment_id := D.payment_id; P.next_reconcile_at := null"]
-    P3 --> D3{"paidAt ≤ P.expires_at?"}
+    D1 -.- N1["Так — оплату вже враховано"]:::note
+    D1 -- Ні --> P3["P.status := 'paid'; P.paid_at := paidAt; P.liqpay_payment_id := lpId;<br/>P.next_reconcile_at := null; P.reconcile_attempts := 0"]
+    P3 --> D3{"paidAt ≤ P.expires_at<br/>AND P.closed_at = null?"}
+    D3 -.- N3["Ні — оплата після expiresAt або оплата закритого платежу<br/>(форму закрив Booking): повертається повністю"]:::note
     D3 -- Так --> O1[/"EMIT PaymentSucceeded(P.id; paidAt; P.lines)"/] --> K3((К))
     D3 -- Ні --> P4["i := 1"]
     P4 --> D4{"i ≤ |P.lines|?"}
@@ -5312,7 +5313,7 @@ flowchart TD
     KE((К)) --> E
 ```
 
-**Як читати.** Якщо оплату вже врахувала звірка — нічого не робимо. Час оплати береться з даних LiqPay (`end_date`), а не з моменту отримання сповіщення; не розібрався → звірка й інцидент. Платіж стає `paid`. Оплата вчасно → Booking отримує `PaymentSucceeded`. Оплата після строку → у циклі за рядками платежу на кожен неповернений залишок створюється повернення, а Booking отримує `PaymentFailed`.
+**Як читати.** Якщо оплату вже враховано — нічого не робимо. Платіж стає `paid`; час оплати взято з даних LiqPay, а не з моменту отримання сповіщення. Оплата вчасно → Booking отримує `PaymentSucceeded`. Оплата після строку або оплата форми, яку Booking уже закрив, → у циклі за рядками платежу на кожен неповернений залишок створюється повернення, а Booking отримує `PaymentFailed`.
 
 #### 2.3. `HandleReversal(P; D; key; t0)`
 
@@ -5339,7 +5340,8 @@ flowchart TD
     classDef note fill:#ffffff,stroke:#888888,stroke-dasharray:4 3,color:#333333
     S(["Вхід HandleReversal(P; D; key; t0)"]) --> D1{"P.paid_at = null<br/>OR D.refund_amount = null?"}
     D1 -- Так --> P1["Incident(P; 'reversal_data')"] --> K1((К))
-    D1 -- Ні --> P2["Ra := D.refund_amount;<br/>Own := {r ∈ P.refunds : r.reason ≠ 'provider_reversal' AND r.status = 'succeeded'};<br/>covered := Σ_{r ∈ Own} r.amount;<br/>Pend := {r ∈ P.refunds : r.reason ≠ 'provider_reversal' AND r.status = 'requested'};<br/>pending := Σ_{r ∈ Pend} r.amount"]
+    D1 -- Ні --> P2["Ra := D.refund_amount;<br/>Own := {r ∈ P.refunds : r.reason ≠ 'provider_reversal' AND r.status = 'succeeded'};<br/>covered := Σ_{r ∈ Own} r.amount;<br/>Pend := {r ∈ P.refunds : r.reason ≠ 'provider_reversal' AND r.status = 'requested'<br/>AND r.attempted_at ≠ null};<br/>pending := Σ_{r ∈ Pend} r.amount"]
+    P2 -.- N2["Pend — лише повернення в польоті, не більше одного<br/>(refunds_one_in_flight); повернення в черзі LiqPay ще не викликав"]:::note
     P2 --> D2{"covered > Ra?"}
     D2 -- Так --> P3["Incident(P; 'refund_amount_mismatch')"]
     D2 -- Ні --> P4
@@ -5452,18 +5454,21 @@ config:
 ---
 flowchart TD
     classDef note fill:#ffffff,stroke:#888888,stroke-dasharray:4 3,color:#333333
-    S(["Початок"]) --> I[/"ResolveReversal(payId; amount; incidentId)"/]
-    I --> P1["t0 := now; P := payment(payId) FOR UPDATE;<br/>dk := ('operator'; incidentId)"]
-    P1 --> P2["ins := INSERT processed_callbacks (dedup_key := dk;<br/>callback_id := null; processed_at := t0) ON CONFLICT DO NOTHING"]
+    S(["Початок"]) --> I[/"ResolveReversal(payId; amount; incidentId; opId)"/]
+    I --> P1["t0 := now; P := payment(payId) FOR UPDATE;<br/>I := payment_incidents(incidentId) FOR UPDATE;<br/>dk := 'op|' ‖ incidentId"]
+    P1 --> D0{"I = null OR I.status ≠ 'open'<br/>OR I.code ≠ 'reversal_during_own_refund'<br/>OR I.payment_id ≠ payId<br/>OR amount ≤ 0 OR amount > I.amount?"}
+    D0 -- Так --> O1[/"EMIT NotifyOperator(incidentId; 'resolve_rejected')"/] --> K0((К))
+    D0 -- Ні --> P2["ins := INSERT processed_callbacks (dedup_key := dk;<br/>callback_id := null; processed_at := t0) ON CONFLICT DO NOTHING"]
     P2 --> D1{"ins = 0?"}
     D1 -- Так --> K1((К))
     D1 -- Ні --> C1[["Distribute(P; amount; dk; t0)"]]
     C1 --> C2[["UpdateRefundStatus(P)"]]
-    C2 --> E(["Кінець"])
+    C2 --> C3[["Resolve(I; 'distributed ' ‖ Fmt2(amount); opId; t0)"]]
+    C3 --> E(["Кінець"])
     KE((К)) --> E
 ```
 
-**Як читати.** Команда оператора після розгляду інциденту: та сама процедура розподілу (2.5) під власним ключем, щоб повторна команда не розподілила суму вдруге, а наступні сповіщення LiqPay урахували вже розподілене.
+**Як читати.** Команда оператора після розгляду інциденту. Спершу перевіряється, що інцидент відкритий, належить цьому платежу і сума не перевищує спірну; інакше оператор отримує відмову. Далі — та сама процедура розподілу (2.5) під власним ключем, а інцидент закривається з рішенням оператора; ключ потрібен, щоб повторна команда не розподілила суму вдруге, а наступні сповіщення LiqPay урахували вже розподілене.
 
 #### 2.7. `ON PaymentReversed(payId; Items)` (Booking)
 
@@ -5510,13 +5515,14 @@ flowchart TD
     P6 --> D7{"(∃ I ∈ booking_incidents: I.booking_id = B.id)<br/>OR B.status ∉ {'confirmed'; 'completed'}?"}
     D7 -- Так --> O2[/"EMIT NotifyOperator(B.id; It)"/] --> C2o5((2))
     D7 -- Ні --> D8{"It.kind = 'booking'<br/>AND It.x = It.line_amount<br/>AND t0 < lower(B.period)?"}
-    D8 -- Так --> P7["B.status := 'cancelled'; B.cancel_reason := 'payment_reversed';<br/>B.cancelled_at := t0"] --> C2o6((2))
+    D8 -- Так --> C3[["CancelByReversal(B; t0)"]] --> C2o6((2))
+    C3 -.- N2["CancelByReversal: B.status := 'cancelled'; B.cancel_reason := 'payment_reversed';<br/>B.cancelled_at := t0; S := saga(B.id); IF S.step = 'committing_points'<br/>THEN S.step := 'done'; S.timeout_at := null; benR, proR — за B.discount_source;<br/>IF B.points_used > 0 OR benR OR proR THEN EMIT ReturnLoyalty(B.id; B.points_used; benR; proR)"]:::note
     D8 -- Ні --> C2[["NewDebt(B.driver_id; It.x; It.refund_id; t0)"]] --> C2o7((2))
-    C2 -.- N1["NewDebt(drv; a; rf; t0): INSERT debts (driver_id := drv;<br/>source := 'payment_reversal'; reversal_refund_id := rf; amount := a;<br/>status := 'open'; created_at := t0); INSERT debt_events (…; event := 'created')"]:::note
+    C2 -.- N1["NewDebt(drv; a; rf; t0): LockDriver(drv); INSERT debts (driver_id := drv;<br/>source := 'payment_reversal'; reversal_refund_id := rf; amount := a;<br/>status := 'open'; created_at := t0); INSERT debt_events (…; event := 'created')"]:::note
     C2i((2)) --> PI["i := i + 1"] --> A1o((1))
 ```
 
-**Як читати.** Booking обробляє розподілені суми в циклі. Повторна подія відсіюється таблицею `processed_reversals` (з'єднувач «2» — перехід до наступного елемента). Рядок боргу: якщо борг сплачено саме цим платежем — повністю повернений борг відновлюється, частково повернений стає новим боргом; інакше — оператор. Рядок бронювання: є інцидент або бронювання не `confirmed` / `completed` → оператор; повне повернення до початку бронювання → бронювання скасовується без боргу; інакше повернена сума стає боргом водія.
+**Як читати.** Booking обробляє розподілені суми в циклі. Повторна подія відсіюється таблицею `processed_reversals` (з'єднувач «2» — перехід до наступного елемента). Рядок боргу: якщо борг сплачено саме цим платежем — повністю повернений борг відновлюється, частково повернений стає новим боргом; інакше — оператор. Рядок бронювання: є інцидент або бронювання не `confirmed` / `completed` → оператор; повне повернення до початку бронювання → бронювання скасовується без боргу (сага зупиняється, Loyalty повертає бали й пільгу); інакше повернена сума стає боргом водія.
 
 #### 2.8. `ON ReconcilePayment(payId)` (Payment)
 
@@ -5571,7 +5577,7 @@ flowchart TD
     P1 --> D1{"B = null?"}
     D1 -- Так --> O1[/"404 BOOKING_NOT_FOUND"/] --> K1((К))
     D1 -- Ні --> D2{"B.status = 'cancelled'<br/>AND B.cancel_reason = 'driver'?"}
-    D2 -- Так --> O2[/"(200; SavedCancellation(B.id))"/] --> K2((К))
+    D2 -- Так --> O2[/"(200; Cancellation(cancellations(B.id)))"/] --> K2((К))
     D2 -- Ні --> D3{"B.status ∉ {'pending_payment';<br/>'confirmed'}?"}
     D3 -- Так --> O3[/"409 BOOKING_NOT_CANCELLABLE"/] --> K3((К))
     D3 -- Ні --> P2["s := lower(B.period)"]
@@ -5603,16 +5609,20 @@ flowchart TD
     P8 --> P11
     P9 --> P11
     P10 --> P11["money := Round2(B.total_price × share);<br/>pts := Floor(B.points_used × share);<br/>benR := (share = 1,00) AND (B.discount_source ∈ {'welcome_benefit'; 'birthday_benefit'});<br/>proR := (share = 1,00) AND (B.discount_source = 'promo_code')"]
-    P11 --> P12["BEGIN;<br/>ok := UPDATE B SET (status := 'cancelled'; cancel_reason := 'driver';<br/>cancelled_at := t0) WHERE id = B.id AND xmin = B.xmin"]
-    P12 --> D13{"ok?"}
-    D13 -- Ні --> P13["ROLLBACK"] --> O7[/"409 CONCURRENT_MODIFICATION"/] --> K7((К))
-    D13 -- Так --> P14["S := saga(B.id); key := null"]
+    P11 --> P12["BEGIN;<br/>B.status := 'cancelled'; B.cancel_reason := 'driver'; B.cancelled_at := t0;<br/>res := SaveChanges()"]
+    P12 --> D13{"res = CONCURRENCY_CONFLICT?"}
+    D13 -- Так --> P13["ROLLBACK"] --> O7[/"409 CONCURRENT_MODIFICATION"/] --> K7((К))
+    D13 -- Ні --> P14["S := saga(B.id); key := null"]
     P14 --> D14{"p = 'unpaid'?"}
     D14 -- Так --> D15{"S.step ≠ 'done'?"}
     D15 -- Так --> C1[["Compensate(B; S; t0)"]]
     D15 -- Ні --> P20
     C1 --> P20
-    D14 -- Ні --> D16{"money > 0 OR pts > 0<br/>OR benR OR proR?"}
+    C1 -.- N3["Compensate не змінює стан 'cancelled'"]:::note
+    D14 -- Ні --> D14a{"S.step = 'committing_points'?"}
+    D14a -- Так --> P14a["S.step := 'done'; S.timeout_at := null"]
+    D14a -- Ні --> D16
+    P14a --> D16{"money > 0 OR pts > 0<br/>OR benR OR proR?"}
     D16 -- Так --> P15["key := UUIDv7();<br/>INSERT booking_refunds (booking_id := B.id; reason := reason; money_share := share;<br/>money_amount := money; points_returned := pts; idempotency_key := key; requested_at := t0)"]
     D16 -- Ні --> D17
     P15 --> D17{"money > 0?"}
@@ -5622,19 +5632,23 @@ flowchart TD
     D18 -- Так --> O9[/"EMIT ReturnLoyalty(B.id; pts; benR; proR)"/]
     D18 -- Ні --> D19
     O9 --> D19{"B.kind = 'immediate'?"}
-    D19 -- Так --> O10[/"EMIT EndParkingSession(B.id)"/]
+    D19 -- Так --> O10["UPDATE parking_sessions SET (status := 'completed'; ended_at := t0;<br/>end_source := 'driver') WHERE booking_id = B.id AND status = 'active'"]
     D19 -- Ні --> P20
-    O10 --> P20["SaveCancellation(B.id; p; money; pts; benR; proR; key); COMMIT"]
-    P20 --> D20{"money > 0?"}
-    D20 -- Так --> P21["rs := 'requested'; rid := key"]
-    D20 -- Ні --> P22["rs := 'not_required'; rid := null"]
+    O10 --> P20{"money > 0?"}
+    P20 -- Так --> P20a["rid := key"]
+    P20 -- Ні --> P20b["rid := null"]
+    P20a --> P20c
+    P20b --> P20c["INSERT cancellations (booking_id := B.id; policy := p; money_amount := money;<br/>points_returned := pts; benefit_returned := benR; promo_released := proR;<br/>refund_id := rid; cancelled_at := t0); COMMIT"]
+    P20c --> D20{"money > 0?"}
+    D20 -- Так --> P21["rs := 'requested'"]
+    D20 -- Ні --> P22["rs := 'not_required'"]
     P21 --> O11
     P22 --> O11[/"(200; Cancellation(bookingId := B.id; status := 'cancelled'; cancelledAt := t0;<br/>terms := (p; money; pts; benR; proR); refundStatus := rs; refundId := rid))"/]
     O11 --> E(["Кінець"])
     KE((К)) --> E
 ```
 
-**Як читати.** Водій скасовує бронювання. Чужого або неіснуючого бронювання «не видно» (404). Повторне скасування повертає той самий результат (200). Скасувати можна лише бронювання, що чекає оплати або підтверджене. Далі визначається політика: не оплачене → `unpaid`; завчасне не пізніше ніж за 1 год до початку → `early`; завчасне до початку → `late`; «зараз» протягом 5 хв після підтвердження → `immediate_window`; інакше вже почалося (409). Бронювання з продовженням не скасовується. Якщо політика змінилась відносно тієї, яку бачив водій, → 409 з новими умовами. Частка повернення: 100 % для `early` і `immediate_window`, 50 % для `late`, 0 для `unpaid`; з неї рахуються гроші, бали, повернення пільги або промокоду. Транзакція: бронювання → `cancelled` (паралельна зміна → 409). Для `unpaid` — компенсація саги; інакше записується розрахунок повернення й надсилаються команди: Payment — повернути гроші, Loyalty — повернути бали й пільгу, для «зараз» — завершити паркувальну сесію. Відповідь 200.
+**Як читати.** Водій скасовує бронювання. Чужого або неіснуючого бронювання «не видно» (404). Повторне скасування повертає той самий результат (200). Скасувати можна лише бронювання, що чекає оплати або підтверджене. Далі визначається політика: не оплачене → `unpaid`; завчасне не пізніше ніж за 1 год до початку → `early`; завчасне до початку → `late`; «зараз» протягом 5 хв після підтвердження → `immediate_window`; інакше вже почалося (409). Бронювання з продовженням не скасовується. Якщо політика змінилась відносно тієї, яку бачив водій, → 409 з новими умовами. Частка повернення: 100 % для `early` і `immediate_window`, 50 % для `late`, 0 для `unpaid`; з неї рахуються гроші, бали, повернення пільги або промокоду. Транзакція: бронювання → `cancelled` (паралельна зміна → 409). Для `unpaid` — компенсація саги; інакше сага зупиняється, записується розрахунок повернення й надсилаються команди: Payment — повернути гроші, Loyalty — повернути бали й пільгу; для «зараз» паркувальна сесія завершується в тій самій транзакції. Результат зберігається, тож повторне скасування повертає його ж. Відповідь 200.
 
 #### 3.2. `ON RefundRequested(key; payId; kind; refId; money; reason)` (Payment)
 
@@ -5665,13 +5679,14 @@ flowchart TD
     D1 -- Так --> K1((К))
     D1 -- Ні --> P2["P := payment(payId) FOR UPDATE;<br/>L := ⟨x ∈ P.lines : x.kind = kind AND x.reference_id = refId⟩[1]"]
     P2 --> D2{"L = null?"}
-    D2 -- Так --> P3["Incident(key; 'line_not_found')"] --> K2((К))
+    D2 -- Так --> P3["Incident(P; 'line_not_found'; money)"] --> K2((К))
     D2 -- Ні --> P4["a := MIN(money; L.amount − L.refunded_amount)"]
     P4 --> D3{"a < money?"}
-    D3 -- Так --> P5["Incident(key; 'refund_capped'; money − a)"]
+    D3 -- Так --> P5["Incident(P; 'refund_capped'; money − a)"]
     D3 -- Ні --> D4
     P5 --> D4{"a ≤ 0?"}
     D4 -- Так --> K3((К))
+    D4 -.- N2["L = null або a ≤ 0: запис refunds не створюється;<br/>refundId з Cancellation у Payment.refunds відсутній, оператор отримує інцидент"]:::note
     D4 -- Ні --> C1[["RequestRefund(P; L; a; reason; key; t0)"]]
     C1 -.- N1["RequestRefund: INSERT refunds (id := key; payment_id := P.id;<br/>payment_line_id := L.id; amount := a; status := 'requested';<br/>reason := reason; idempotency_key := key; requested_at := t0);<br/>L.refunded_amount := L.refunded_amount + a; EMIT ExecuteRefund(key; 0)"]:::note
     C1 --> E(["Кінець"])
@@ -5713,34 +5728,53 @@ flowchart TD
     P1 --> D1{"Rf.status ≠ 'requested'?"}
     D1 -- Так --> P2["COMMIT"] --> K1((К))
     D1 -- Ні --> D2{"M.type = 'ExecuteRefund'<br/>AND Rf.attempted_at = null?"}
-    D2 -- Так --> P3["Rf.attempted_at := now; mode := 'refund'"]
+    D2 -- Так --> Q1{"∃ r ∈ P.refunds: r.id ≠ Rf.id<br/>AND r.status = 'requested'<br/>AND r.attempted_at ≠ null?"}
+    Q1 -.- NQ["Власні повернення платежу — по черзі (refunds_one_in_flight);<br/>після завершення повернення в польоті чергу продовжує KickQueue"]:::note
+    Q1 -- Так --> Q2{"an < N_MAX?"}
+    Q2 -- Так --> Q3[/"SCHEDULE ExecuteRefund(key; an + 1)<br/>на now + T_CHECK × 2^(an)"/]
+    Q2 -- Ні --> Q4{"NOT ∃ I ∈ payment_incidents: I.refund_id = Rf.id<br/>AND I.code = 'refund_queue_blocked' AND I.status = 'open'?"}
+    Q4 -- Так --> Q5["Incident(Rf; 'refund_queue_blocked')"]
+    Q4 -- Ні --> Q6
+    Q3 --> Q6
+    Q5 --> Q6["COMMIT"] --> K5((К))
+    Q1 -- Ні --> P3["Rf.attempted_at := now; mode := 'refund'"]
     D2 -- Ні --> P4["mode := 'status'"]
     P3 --> P5
     P4 --> P5["COMMIT"]
     P5 --> D3{"mode = 'refund'?"}
     D3 -- Так --> O1[/"res := LiqPayRefund(P.order_id; Rf.amount; T_HTTP)"/]
-    D3 -- Ні --> O2[/"res := LiqPayRefundStatus(P.order_id; Rf.amount; T_HTTP)"/]
+    D3 -- Ні --> O2[/"res := LiqPayStatus(P.order_id; T_HTTP)"/]
+    O1 -.- N1["res.outcome ∈ {'success'; 'rejected'; 'unknown'};<br/>'unknown' — тайм-аут, мережева помилка або 5xx"]:::note
+    O2 -.- N3["res.outcome ∈ {'ok'; 'unknown'}; за 'ok' — res.refund_amount,<br/>накопичувальна сума повернень за платежем"]:::note
     O1 --> P6
     O2 --> P6["BEGIN; P := payment(P.id) FOR UPDATE;<br/>Rf := refund(key); L := line(Rf.payment_line_id)"]
-    O1 -.- N1["res.outcome ∈ {'success'; 'rejected'; 'unknown'};<br/>'unknown' — тайм-аут, мережева помилка, 5xx<br/>або повернення не знайдено під час перевірки"]:::note
     P6 --> D4{"Rf.status ≠ 'requested'?"}
     D4 -- Так --> P7["COMMIT"] --> K2((К))
-    D4 -- Ні --> D5{"res.outcome = 'success'?"}
+    D4 -- Ні --> R1{"mode = 'status'<br/>AND res.outcome = 'ok'?"}
+    R1 -- Ні --> D5
+    R1 -- Так --> R2["done := Σ_{r ∈ P.refunds : r.status = 'succeeded'} r.amount"]
+    R2 --> R3{"res.refund_amount =<br/>done + Rf.amount?"}
+    R3 -- Так --> R4["res.outcome := 'success'; res.id := null"] --> D5
+    R3 -- Ні --> R5{"res.refund_amount = done?"}
+    R5 -- Так --> R6["res.outcome := 'unknown'"] --> D5
+    R5 -- Ні --> R7["Incident(Rf; 'unknown_outcome'); COMMIT"] --> K6((К))
+    R5 -.- NR["Сума не пояснюється відомими поверненнями;<br/>рішення приймає оператор (алгоритм 3.4)"]:::note
+    D5{"res.outcome = 'success'?"}
     D5 -- Так --> P8["Rf.status := 'succeeded'; Rf.liqpay_refund_id := res.id;<br/>Rf.completed_at := now"]
-    P8 --> C1[["UpdateRefundStatus(P)"]] --> P9["COMMIT"] --> K3((К))
+    P8 --> C1[["UpdateRefundStatus(P)"]] --> C3[["KickQueue(P)"]] --> P9["COMMIT"] --> K3((К))
     D5 -- Ні --> D6{"res.outcome = 'rejected'?"}
-    D6 -- Так --> P10["Rf.status := 'failed'; Rf.completed_at := now;<br/>L.refunded_amount := L.refunded_amount − Rf.amount;<br/>Incident(Rf; 'refund_rejected'); COMMIT"] --> K4((К))
+    D6 -- Так --> P10["Rf.status := 'failed'; Rf.completed_at := now;<br/>L.refunded_amount := L.refunded_amount − Rf.amount;<br/>Incident(Rf; 'refund_rejected')"] --> C4[["KickQueue(P)"]] --> P13["COMMIT"] --> K4((К))
     D6 -- Ні --> D7{"an < N_MAX?"}
     D7 -- Так --> O3[/"SCHEDULE CheckRefund(key; an + 1)<br/>на now + T_CHECK × 2^(an)"/]
     D7 -- Ні --> P11["Incident(Rf; 'unknown_outcome')"]
     O3 --> P12
     P11 --> P12["COMMIT"]
     P12 --> E(["Кінець"])
-    D2 -.- N2["action=refund для одного Refund — не більше одного разу:<br/>повторна доставка лише перевіряє стан"]:::note
+    C3 -.- NK["KickQueue(P): Rq := ⟨r ∈ P.refunds : r.status = 'requested' AND r.attempted_at = null⟩<br/>за (requested_at; id); IF |Rq| > 0 THEN EMIT ExecuteRefund(Rq[1].id; 0)"]:::note
     KE((К)) --> E
 ```
 
-**Як читати.** Виконання повернення у дві фази. Фаза 1 (транзакція): позначити, що спроба повернення почалася (`attempted_at`). Між фазами — виклик LiqPay: перший раз `action=refund`, а будь-яка повторна доставка лише перевіряє стан, тож гроші ніколи не повертаються двічі. Фаза 2 (транзакція): успіх → `succeeded` і оновлення статусу платежу; LiqPay відмовив → `failed`, сума знову доступна, інцидент; результат невідомий (тайм-аут, мережа) → повторна перевірка з подвоєною паузою, не більше `N_MAX` разів, далі інцидент для оператора.
+**Як читати.** Виконання повернення у дві фази. Фаза 1 (транзакція): повернення одного платежу виконуються по черзі — якщо інше повернення ще в польоті, спроба відкладається (після `N_MAX` спроб — інцидент `refund_queue_blocked`); інакше позначити, що спроба почалася (`attempted_at`). Між фазами — виклик LiqPay: перший раз `action=refund`, а будь-яка повторна доставка лише перевіряє стан, тож гроші ніколи не повертаються двічі. Фаза 2 (транзакція): під час перевірки стану результат визначається за накопичувальною сумою повернень (сума, яку не пояснюють відомі повернення, → інцидент); успіх → `succeeded`, оновлення статусу платежу й запуск наступного повернення черги; LiqPay відмовив → `failed`, сума знову доступна, інцидент; результат невідомий (тайм-аут, мережа) → повторна перевірка з подвоєною паузою, не більше `N_MAX` разів, далі інцидент для оператора.
 
 #### 3.4. `ON ResolveRefund(refundId; outcome; lrId; incidentId; opId)` (Payment, команда оператора)
 
